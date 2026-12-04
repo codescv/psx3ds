@@ -359,10 +359,12 @@ static const char *telem_cpu_str(u32 mode) {
     }
 }
 
-void ctr_telemetry_on_boot(const PsxSystem *sys, const CtrHwInfo *hw, const char *game_path) {
+void ctr_telemetry_on_boot(PsxSystem *sys, const CtrHwInfo *hw, const char *game_path) {
     if (!ctr_telemetry_active() || !sys) {
         return;
     }
+    sys->bus.srd_prof_enabled = true;
+    bus_slow_read_prof_reset(&sys->bus);
     u64 now_us = plat_time_us();
     reset_window(now_us);
     CtrAudioTelemetry aud;
@@ -423,11 +425,12 @@ void ctr_telemetry_send_log(const char *line, u32 len) {
     }
 }
 
-void ctr_telemetry_frame(const PsxSystem *sys, const CtrHwInfo *hw) {
+void ctr_telemetry_frame(PsxSystem *sys, const CtrHwInfo *hw) {
     (void)hw;
     if (!ctr_telemetry_active() || !sys) {
         return;
     }
+    sys->bus.srd_prof_enabled = true;
 
     const PsxStats *fs = &sys->stats;
     psx_stats_accumulate(&g_win_stats, fs);
@@ -510,6 +513,37 @@ void ctr_telemetry_frame(const PsxSystem *sys, const CtrHwInfo *hw) {
     if (plen > 0) {
         if (plen >= (int)sizeof(pkt)) plen = (int)sizeof(pkt) - 1;
         send_packet_nonblock(pkt, plen, false, true, (g_seq % 10u) == 0u);
+    }
+
+    if ((g_seq % 4u) == 0u) {
+        PsxSrdEntry top[8];
+        u32 ovf = 0u;
+        u32 n = bus_slow_read_prof_top(&sys->bus, top, 8u, &ovf, true);
+        if (n > 0u || ovf > 0u) {
+            char spkt[768];
+            int pos = snprintf(spkt, sizeof(spkt),
+                               "{\"type\":\"srd\",\"seq\":%u,\"t_ms\":%u,\"ovf\":%u,\"top\":[",
+                               (unsigned)g_seq, (unsigned)t_ms, (unsigned)ovf);
+            if (pos > 0) {
+                for (u32 i = 0u; i < n && (size_t)pos + 64u < sizeof(spkt); i++) {
+                    int adv = snprintf(spkt + pos, sizeof(spkt) - (size_t)pos,
+                                       "%s[\"0x%08X\",\"0x%08X\",\"0x%08X\",%u]",
+                                       (i > 0u) ? "," : "",
+                                       (unsigned)top[i].key,
+                                       (unsigned)top[i].sample_addr,
+                                       (unsigned)top[i].sample_pc,
+                                       (unsigned)top[i].count);
+                    if (adv <= 0) {
+                        break;
+                    }
+                    pos += adv;
+                }
+                if ((size_t)pos + 4u < sizeof(spkt)) {
+                    pos += snprintf(spkt + pos, sizeof(spkt) - (size_t)pos, "]}\n");
+                    send_packet_nonblock(spkt, pos, false, true, false);
+                }
+            }
+        }
     }
 
     reset_window(now_us);

@@ -347,6 +347,18 @@ def run_listener(bind_ip: str, port: int, out_path: Optional[str]) -> int:
                 kind = obj.get("type", "")
                 if kind == "perf":
                     print(format_perf_line(obj), flush=True)
+                elif kind == "srd":
+                    t_s = float(obj.get("t_ms", 0)) / 1000.0
+                    ovf = int(obj.get("ovf", 0))
+                    items = []
+                    for entry in obj.get("top", []):
+                        if isinstance(entry, list) and len(entry) >= 4:
+                            key, saddr, spc, cnt = entry[0], entry[1], entry[2], entry[3]
+                            if key == saddr:
+                                items.append(f"{key}(pc={spc})={cnt}")
+                            else:
+                                items.append(f"{key}(ex={saddr} pc={spc})={cnt}")
+                    print(f"[SRD  {t_s:6.1f}s] ovf={ovf} " + " ".join(items), flush=True)
                 elif kind == "log":
                     t_s = float(obj.get("t_ms", 0)) / 1000.0
                     print(f"[LOG  {t_s:6.1f}s] {obj.get('msg', '')}", flush=True)

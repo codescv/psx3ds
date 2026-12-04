@@ -224,6 +224,7 @@ void bus_reset(PsxSystem *sys) {
     b->ram_size_reg = PSX_RAM_SIZE_DEFAULT;
     b->exp2_post = 0u;
     memcpy(b->mem_ctrl, k_mem_ctrl_defaults, sizeof(k_mem_ctrl_defaults));
+    bus_slow_read_prof_reset(b);
 
     fastmem_build(b);
     sys->cpu.sys.p = sys;
@@ -262,6 +263,82 @@ void bus_state(PsxSystem *sys, StateIO *st) {
 
 void bus_shutdown(PsxSystem *sys) {
     (void)sys;
+}
+
+void bus_slow_read_prof_reset(PsxBus *b) {
+    if (!b) {
+        return;
+    }
+    b->srd_prof_overflow = 0u;
+    memset(b->srd_prof, 0, sizeof(b->srd_prof));
+}
+
+u32 bus_slow_read_prof_top(PsxBus *b, PsxSrdEntry *out, u32 max_n,
+                           u32 *out_overflow, bool reset) {
+    if (out_overflow) {
+        *out_overflow = b ? b->srd_prof_overflow : 0u;
+    }
+    if (!b) {
+        return 0u;
+    }
+    PsxSrdEntry tmp[PSX_SRD_PROF_SLOTS];
+    u32 n = 0u;
+    for (u32 i = 0u; i < PSX_SRD_PROF_SLOTS; i++) {
+        if (b->srd_prof[i].count != 0u) {
+            tmp[n++] = b->srd_prof[i];
+        }
+    }
+    for (u32 i = 0u; i < n; i++) {
+        u32 best = i;
+        for (u32 j = i + 1u; j < n; j++) {
+            if (tmp[j].count > tmp[best].count) {
+                best = j;
+            }
+        }
+        if (best != i) {
+            PsxSrdEntry swp = tmp[i];
+            tmp[i] = tmp[best];
+            tmp[best] = swp;
+        }
+    }
+    u32 ret = (n < max_n) ? n : max_n;
+    if (out && ret > 0u) {
+        memcpy(out, tmp, (size_t)ret * sizeof(PsxSrdEntry));
+    }
+    if (reset) {
+        bus_slow_read_prof_reset(b);
+    }
+    return ret;
+}
+
+static inline void bus_record_slow_read(PsxBus *b, u32 a, u32 pc) {
+    u32 key;
+    if ((a & 0x1FFF0000u) == 0x1F800000u) {
+        if ((a & 0x0000F000u) == 0x00001000u) {
+            key = a;
+        } else {
+            key = a & 0xFFFFF000u;
+        }
+    } else {
+        key = a & 0xFFF00000u;
+    }
+    u32 h = ((key >> 2) ^ (key >> 12) ^ (key >> 20)) & (PSX_SRD_PROF_SLOTS - 1u);
+    for (u32 p = 0u; p < 4u; p++) {
+        PsxSrdEntry *e = &b->srd_prof[(h + p) & (PSX_SRD_PROF_SLOTS - 1u)];
+        if (e->count == 0u) {
+            e->key = key;
+            e->sample_addr = a;
+            e->sample_pc = pc;
+            e->count = 1u;
+            return;
+        }
+        if (e->key == key) {
+            e->count++;
+            e->sample_pc = pc;
+            return;
+        }
+    }
+    b->srd_prof_overflow++;
 }
 
 /* --------------------------------------------------------------------------
@@ -406,6 +483,9 @@ static u32 bus_read_slow_common(PsxCpu *c, u32 a, u32 width) {
     PsxSystem *sys = (PsxSystem *)c->sys.p;
     PsxBus *b = &sys->bus;
     sys->stats.slow_reads++;
+    if (PSX_UNLIKELY(b->srd_prof_enabled)) {
+        bus_record_slow_read(b, a, c->pc);
+    }
 
     if (PSX_UNLIKELY(psx_addr_fault(c, a, width))) {
         bus_fault(c, PSX_EXC_ADEL, a);

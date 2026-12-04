@@ -9,12 +9,20 @@
 #define PSX_FM_ENTRIES    (1u << (32u - PSX_FM_SHIFT)) /* 1,048,576 4 KiB pages */
 #define PSX_FM_BYTES      ((size_t)PSX_FM_ENTRIES * sizeof(uintptr_t))
 #define PSX_RAM_PAGES     512u
-#define PSX_MMIO_SLOTS    256u /* 4 KiB 0x1F801xxx / 16-byte slots */
+#define PSX_MMIO_SLOTS      256u /* 4 KiB 0x1F801xxx / 16-byte slots */
+#define PSX_SRD_PROF_SLOTS  32u
 
 typedef enum PsxCodePageMode {
     PSX_PAGE_TRAP   = 0,
     PSX_PAGE_VERIFY = 1
 } PsxCodePageMode;
+
+typedef struct PsxSrdEntry {
+    u32 key;
+    u32 sample_addr;
+    u32 sample_pc;
+    u32 count;
+} PsxSrdEntry;
 
 typedef u32  (*MmioRead)(PsxSystem *sys, u32 addr, u32 width);
 typedef void (*MmioWrite)(PsxSystem *sys, u32 addr, u32 v, u32 width);
@@ -34,8 +42,11 @@ typedef struct PsxBus {
     bool       strict_ram_size;                /* copy of cfg.strict_ram_size */
     u32        mem_ctrl[9];                    /* 0x1F801000..0x1F801020 */
     u32        exp2_post;                      /* 0x1F802041 */
-    MmioRead   mmio_r[PSX_MMIO_SLOTS];
-    MmioWrite  mmio_w[PSX_MMIO_SLOTS];
+    MmioRead    mmio_r[PSX_MMIO_SLOTS];
+    MmioWrite   mmio_w[PSX_MMIO_SLOTS];
+    bool        srd_prof_enabled;
+    u32         srd_prof_overflow;
+    PsxSrdEntry srd_prof[PSX_SRD_PROF_SLOTS];
 } PsxBus;
 
 /* Lifecycle */
@@ -43,6 +54,10 @@ void bus_init(PsxSystem *sys);
 void bus_reset(PsxSystem *sys);
 void bus_state(PsxSystem *sys, StateIO *st);
 void bus_shutdown(PsxSystem *sys);
+
+void bus_slow_read_prof_reset(PsxBus *b);
+u32  bus_slow_read_prof_top(PsxBus *b, PsxSrdEntry *out, u32 max_n,
+                            u32 *out_overflow, bool reset);
 
 /* MMIO handler registration (base in 0x1F801000..0x1F801FFF, 16-byte aligned) */
 void bus_mmio_register(PsxSystem *sys, u32 base, u32 size,

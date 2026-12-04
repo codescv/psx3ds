@@ -100,6 +100,7 @@ static u32  g_wb_submitted = 0u;
 static u32  g_wb_active = 0u;
 static u32  g_pcm_peak = 0u;
 static bool g_logged_first_audio = false;
+static u32  g_und_log_count = 0u;
 
 /* Lock-free SPSC staging ring for sync plat_audio_push() */
 static s16              g_push_ring[CTR_NDSP_RING_FRAMES * 2u];
@@ -198,6 +199,7 @@ void ctr_audio_bind_system(PsxSystem *sys) {
     g_wb_active = 0u;
     g_pcm_peak = 0u;
     g_logged_first_audio = false;
+    g_und_log_count = 0u;
     g_last_wb_progress_us = 0ULL;
     __atomic_store_n(&g_worker_render_us, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_worker_chunks, 0u, __ATOMIC_RELAXED);
@@ -417,6 +419,30 @@ static void update_ndsp_rate(PsxSystem *sys, u32 queued) {
     }
 }
 
+static void log_ndsp_state(const char *tag, u32 seq_num, const PsxSystem *sys,
+                           u32 active_wbufs, u64 now_us) {
+    u32 dt_ms = (g_last_wb_progress_us != 0ULL && now_us >= g_last_wb_progress_us)
+                    ? (u32)((now_us - g_last_wb_progress_us) / 1000ULL)
+                    : 0u;
+    plat_log("[audio_ndsp] %s #%u st=%u%u%u%u%u%u%u%u nxt=%u act=%u play=%d seq=%u "
+             "pos=%u q=%u out=%u cmd=%u sub=%u dt=%ums rate=%.0f\n",
+             tag, (unsigned)seq_num,
+             (unsigned)g_wbufs[0].status, (unsigned)g_wbufs[1].status,
+             (unsigned)g_wbufs[2].status, (unsigned)g_wbufs[3].status,
+             (unsigned)g_wbufs[4].status, (unsigned)g_wbufs[5].status,
+             (unsigned)g_wbufs[6].status, (unsigned)g_wbufs[7].status,
+             (unsigned)g_wbuf_next, (unsigned)active_wbufs,
+             (int)ndspChnIsPlaying(CTR_NDSP_CH),
+             (unsigned)ndspChnGetWaveBufSeq(CTR_NDSP_CH),
+             (unsigned)ndspChnGetSamplePos(CTR_NDSP_CH),
+             (unsigned)queued_frames_for(sys),
+             (unsigned)spu_out_queued(sys),
+             (unsigned)(sys ? spu_cmd_backlog(sys) : 0u),
+             (unsigned)g_wb_submitted,
+             (unsigned)dt_ms,
+             (double)g_ndsp_rate);
+}
+
 static void audio_pump_locked(PsxSystem *sys) {
     if (sys && sys->spu.async_mode && !sys->spu.irq_enabled && spu_cmd_backlog(sys) > 0u) {
         if (queued_frames_for(sys) < CTR_NDSP_PRIME_FRAMES) {
@@ -455,6 +481,10 @@ static void audio_pump_locked(PsxSystem *sys) {
          */
         if (g_stream_active) {
             g_stream_active = false;
+            g_und_log_count++;
+            if (g_und_log_count <= 15u || (g_und_log_count % 25u) == 0u) {
+                log_ndsp_state("UND", g_und_log_count, sys, active_wbufs, now_us);
+            }
             if (sys) {
                 __atomic_fetch_add(&sys->stats.spu_underruns, 1u, __ATOMIC_RELAXED);
             }
@@ -474,6 +504,7 @@ static void audio_pump_locked(PsxSystem *sys) {
         if (since > CTR_NDSP_STALL_US ||
             (!ndspChnIsPlaying(CTR_NDSP_CH) && since > CTR_NDSP_STOPPED_US)) {
             /* Wavebufs stuck QUEUED/PLAYING on a stopped DSP channel: hard reset */
+            log_ndsp_state("STALL", g_und_log_count, sys, active_wbufs, now_us);
             plat_log("[audio_ndsp] NDSP stall (active=%u playing=%d %ums) - channel reset\n",
                      (unsigned)active_wbufs, (int)ndspChnIsPlaying(CTR_NDSP_CH),
                      (unsigned)(since / 1000ULL));

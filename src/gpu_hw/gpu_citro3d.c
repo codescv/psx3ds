@@ -112,6 +112,12 @@ typedef struct GpuHwState {
     C3D_Tex           white_tex;
     bool              white_tex_ready;
     u8                cur_tev;        /* GpuHwTexMode currently programmed, 0xFF = unknown */
+    u8                cur_stencil;    /* effective stencil_mode programmed, 0xFF = unknown */
+    u8                cur_alpha_mode; /* GpuHwAlphaMode programmed, 0xFF = unknown */
+    u8                cur_abr;        /* ABR blend mode or 0xFE when opaque, 0xFF = unknown */
+    u8                cur_sc_valid;   /* 1 if cur_sc_* holds current VRAM scissor state */
+    u16               cur_sc_x0, cur_sc_y0, cur_sc_x1, cur_sc_y1;
+    u16               cur_uv_w, cur_uv_h;
     u32               gpu_frame_id;   /* incremented at every C3D_FrameBegin */
 
     /* Lifetime batch-break diagnostics (logged once at destroy) */
@@ -214,7 +220,13 @@ static void configure_common_pipeline(GpuHwState *st) {
     bind_current_ring(st);
     C3D_CullFace(GPU_CULL_NONE);
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-    st->cur_tev = 0xFFu; /* force TEV re-programming on next batch */
+    st->cur_tev = 0xFFu; /* force PICA200 state re-programming on next batch */
+    st->cur_stencil = 0xFFu;
+    st->cur_alpha_mode = 0xFFu;
+    st->cur_abr = 0xFFu;
+    st->cur_sc_valid = 0u;
+    st->cur_uv_w = 0u;
+    st->cur_uv_h = 0u;
 }
 
 /*
@@ -330,6 +342,11 @@ static void set_opaque_blend_state(void) {
 }
 
 static void apply_stencil_state(GpuHwState *st, u8 stencil_mode) {
+    u8 eff = st->has_stencil ? (u8)(stencil_mode & 3u) : 0xFEu;
+    if (st->cur_stencil == eff) {
+        return;
+    }
+    st->cur_stencil = eff;
     if (!st->has_stencil) {
         C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0x00);
         return;
@@ -366,6 +383,11 @@ static void apply_stencil_state(GpuHwState *st, u8 stencil_mode) {
  * UVs are in 1/16-texel fixed point (HW_UV_SHIFT).
  */
 static void set_uv_transform(GpuHwState *st, u32 tex_w, u32 tex_h) {
+    if (st->cur_uv_w == (u16)tex_w && st->cur_uv_h == (u16)tex_h) {
+        return;
+    }
+    st->cur_uv_w = (u16)tex_w;
+    st->cur_uv_h = (u16)tex_h;
     float inv_w = 1.0f / (float)(tex_w << HW_UV_SHIFT);
     float inv_h = 1.0f / (float)(tex_h << HW_UV_SHIFT);
     float nudge_s = (1.0f / 64.0f) / (float)tex_w;
@@ -444,22 +466,28 @@ static void flush_batch(GpuHwState *st) {
      *   PSX y = 511 is at NDC y = -1 (PICA framebuffer y = 0).
      * So PSX [sc_y0, sc_y1) maps to PICA framebuffer Y [512 - sc_y1, 512 - sc_y0).
      */
-    if (k->sc_x0 == 0u && k->sc_y0 == 0u &&
-        k->sc_x1 == GPU_HW_VRAM_W && k->sc_y1 == GPU_HW_VRAM_H) {
-        C3D_SetScissor(GPU_SCISSOR_DISABLE, 0u, 0u, GPU_HW_VRAM_W, GPU_HW_VRAM_H);
-    } else {
-        u32 fb_y0 = GPU_HW_VRAM_H - (u32)k->sc_y1;
-        u32 fb_y1 = GPU_HW_VRAM_H - (u32)k->sc_y0;
-        C3D_SetScissor(GPU_SCISSOR_NORMAL, k->sc_x0, fb_y0, k->sc_x1, fb_y1);
+    if (!st->cur_sc_valid || st->cur_sc_x0 != k->sc_x0 || st->cur_sc_y0 != k->sc_y0 ||
+        st->cur_sc_x1 != k->sc_x1 || st->cur_sc_y1 != k->sc_y1) {
+        if (k->sc_x0 == 0u && k->sc_y0 == 0u &&
+            k->sc_x1 == GPU_HW_VRAM_W && k->sc_y1 == GPU_HW_VRAM_H) {
+            C3D_SetScissor(GPU_SCISSOR_DISABLE, 0u, 0u, GPU_HW_VRAM_W, GPU_HW_VRAM_H);
+        } else {
+            u32 fb_y0 = GPU_HW_VRAM_H - (u32)k->sc_y1;
+            u32 fb_y1 = GPU_HW_VRAM_H - (u32)k->sc_y0;
+            C3D_SetScissor(GPU_SCISSOR_NORMAL, k->sc_x0, fb_y0, k->sc_x1, fb_y1);
+        }
+        st->cur_sc_valid = 1u;
+        st->cur_sc_x0 = k->sc_x0;
+        st->cur_sc_y0 = k->sc_y0;
+        st->cur_sc_x1 = k->sc_x1;
+        st->cur_sc_y1 = k->sc_y1;
     }
 
     if (k->tex_slot >= 0 && k->tex_slot < (s16)GPU_HW_TEXCACHE_SLOTS) {
         C3D_Tex *tex = (C3D_Tex *)st->texcache.slots[k->tex_slot].hw_tex;
-        C3D_TexSetFilter(tex, GPU_NEAREST, GPU_NEAREST);
         C3D_TexBind(0, tex);
         set_uv_transform(st, GPU_HW_TEXPAGE_DIM, GPU_HW_TEXPAGE_DIM);
     } else if (k->tex_slot == HW_SLOT_UPLOAD) {
-        C3D_TexSetFilter(&st->upload_tex, GPU_NEAREST, GPU_NEAREST);
         C3D_TexBind(0, &st->upload_tex);
         set_uv_transform(st, GPU_HW_VRAM_W, GPU_HW_VRAM_H);
     } else {
@@ -475,52 +503,50 @@ static void flush_batch(GpuHwState *st) {
     int first = (int)st->batch_first;
     int count = (int)st->batch_count;
 
-    switch ((GpuHwAlphaMode)k->alpha_mode) {
-        case HW_ALPHA_OPAQUE_NOTEST:
-            C3D_AlphaTest(false, GPU_ALWAYS, 0);
-            set_opaque_blend_state();
-            C3D_DrawArrays(GPU_TRIANGLES, first, count);
-            st->n_draw_calls++;
-            if (st->sys) st->sys->stats.gpu_batches++;
-            break;
+    if ((GpuHwAlphaMode)k->alpha_mode == HW_ALPHA_SEMI_MIXED) {
+        /* Pass A: opaque non-STP texels (alpha == 0xFF) */
+        C3D_AlphaTest(true, GPU_GREATER, 0xC0);
+        set_opaque_blend_state();
+        C3D_DrawArrays(GPU_TRIANGLES, first, count);
 
-        case HW_ALPHA_OPAQUE_MASKED:
-            C3D_AlphaTest(true, GPU_GREATER, 0);
-            set_opaque_blend_state();
-            C3D_DrawArrays(GPU_TRIANGLES, first, count);
-            st->n_draw_calls++;
-            if (st->sys) st->sys->stats.gpu_batches++;
-            break;
-
-        case HW_ALPHA_SEMI_NOTEST:
-            C3D_AlphaTest(false, GPU_ALWAYS, 0);
-            set_abr_blend_state(k->abr);
-            C3D_DrawArrays(GPU_TRIANGLES, first, count);
-            st->n_draw_calls++;
-            if (st->sys) st->sys->stats.gpu_batches++;
-            break;
-
-        case HW_ALPHA_SEMI_ALL_STP:
-            C3D_AlphaTest(true, GPU_GREATER, 0);
-            set_abr_blend_state(k->abr);
-            C3D_DrawArrays(GPU_TRIANGLES, first, count);
-            st->n_draw_calls++;
-            if (st->sys) st->sys->stats.gpu_batches++;
-            break;
-
-        case HW_ALPHA_SEMI_MIXED:
-            /* Pass A: opaque non-STP texels (alpha == 0xFF) */
-            C3D_AlphaTest(true, GPU_GREATER, 0xC0);
-            set_opaque_blend_state();
-            C3D_DrawArrays(GPU_TRIANGLES, first, count);
-
-            /* Pass B: semi-transparent STP texels (alpha == 0x80) */
-            C3D_AlphaTest(true, GPU_EQUAL, 0x80);
-            set_abr_blend_state(k->abr);
-            C3D_DrawArrays(GPU_TRIANGLES, first, count);
-            st->n_draw_calls += 2u;
-            if (st->sys) st->sys->stats.gpu_batches += 2u;
-            break;
+        /* Pass B: semi-transparent STP texels (alpha == 0x80) */
+        C3D_AlphaTest(true, GPU_EQUAL, 0x80);
+        set_abr_blend_state(k->abr);
+        C3D_DrawArrays(GPU_TRIANGLES, first, count);
+        st->n_draw_calls += 2u;
+        if (st->sys) st->sys->stats.gpu_batches += 2u;
+        st->cur_alpha_mode = 0xFFu;
+        st->cur_abr = 0xFFu;
+    } else {
+        bool is_semi = (k->alpha_mode == HW_ALPHA_SEMI_NOTEST ||
+                        k->alpha_mode == HW_ALPHA_SEMI_ALL_STP);
+        u8 need_abr = is_semi ? (u8)(k->abr & 3u) : 0xFEu;
+        if (st->cur_alpha_mode != k->alpha_mode || st->cur_abr != need_abr) {
+            switch ((GpuHwAlphaMode)k->alpha_mode) {
+                case HW_ALPHA_OPAQUE_NOTEST:
+                    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+                    set_opaque_blend_state();
+                    break;
+                case HW_ALPHA_OPAQUE_MASKED:
+                    C3D_AlphaTest(true, GPU_GREATER, 0);
+                    set_opaque_blend_state();
+                    break;
+                case HW_ALPHA_SEMI_NOTEST:
+                    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+                    set_abr_blend_state(k->abr);
+                    break;
+                case HW_ALPHA_SEMI_ALL_STP:
+                default:
+                    C3D_AlphaTest(true, GPU_GREATER, 0);
+                    set_abr_blend_state(k->abr);
+                    break;
+            }
+            st->cur_alpha_mode = k->alpha_mode;
+            st->cur_abr = need_abr;
+        }
+        C3D_DrawArrays(GPU_TRIANGLES, first, count);
+        st->n_draw_calls++;
+        if (st->sys) st->sys->stats.gpu_batches++;
     }
 
     st->batch_first = st->ring_pos;

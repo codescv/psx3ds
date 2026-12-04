@@ -12,6 +12,7 @@
 #define GPU_HW_TEXPAGE_DIM       256u
 #define GPU_HW_TEXPAGE_PIXELS    (GPU_HW_TEXPAGE_DIM * GPU_HW_TEXPAGE_DIM)
 #define GPU_HW_TEXCACHE_SLOTS    128u
+#define GPU_HW_TEXCACHE_HINT_SIZE 256u
 #define GPU_HW_VTX_RING_COUNT    2u
 #define GPU_HW_VTX_RING_VERTS    8192u
 
@@ -84,6 +85,7 @@ typedef struct GpuTexCache {
     bool       allow_rgba8; /* true by default; false if small_mem forces RGBA5551 */
     u32        bytes_alloc; /* pixel storage currently allocated across all slots */
     u32        byte_budget; /* never allocate NEW slot storage beyond this (LINEAR RAM cap) */
+    u8         fast_idx[GPU_HW_TEXCACHE_HINT_SIZE]; /* 2-probe O(1) lookup hint table (0xFF = empty) */
 } GpuTexCache;
 
 /* --------------------------------------------------------------------------

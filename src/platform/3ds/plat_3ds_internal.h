@@ -108,8 +108,8 @@ u32  ctr_audio_queued_frames(void);
 bool ctr_telemetry_init(const CtrHwInfo *hw);
 void ctr_telemetry_shutdown(void);
 bool ctr_telemetry_active(void);
-void ctr_telemetry_on_boot(const PsxSystem *sys, const CtrHwInfo *hw, const char *game_path);
-void ctr_telemetry_frame(const PsxSystem *sys, const CtrHwInfo *hw);
+void ctr_telemetry_on_boot(PsxSystem *sys, const CtrHwInfo *hw, const char *game_path);
+void ctr_telemetry_frame(PsxSystem *sys, const CtrHwInfo *hw);
 void ctr_telemetry_send_log(const char *line, u32 len);
 
 /* plat_3ds.c */

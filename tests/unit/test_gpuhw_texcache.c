@@ -591,6 +591,51 @@ static int test_texcache_clut_dirty_victim_priority(u16 *vram) {
     return 0;
 }
 
+static int test_texcache_hint_table(u16 *vram) {
+    GpuTexCache tc;
+    PsxStats stats;
+    bool hit = false;
+    memset(&stats, 0, sizeof(stats));
+    memset(vram, 0, GPU_HW_VRAM_W * GPU_HW_VRAM_H * sizeof(u16));
+
+    CHECK(gpu_texcache_init(&tc, false, 16u), "init 16-slot cache for hint test");
+    for (u32 i = 0u; i < GPU_HW_TEXCACHE_HINT_SIZE; ++i) {
+        CHECK(tc.fast_idx[i] == 0xFFu, "init clears fast_idx to 0xFF");
+    }
+
+    u16 clut = (u16)(400u << 6);
+    vram[(400u << 10) + 1u] = 0x001Fu;
+    vram[(400u << 10) + 2u] = 0x03E0u;
+    const GpuTexSlot *slots[4];
+    for (u32 tp = 0u; tp < 4u; ++tp) {
+        vram[tp * 64u] = (u16)(0x1111u + tp);
+        slots[tp] = gpu_texcache_lookup(&tc, vram, (u16)tp, 0u, clut, NULL, &stats, &hit);
+        CHECK(slots[tp] != NULL && !hit, "hint test initial upload");
+    }
+
+    /* Alternating between pages ensures MRU misses while fast_idx must hit */
+    for (u32 round = 0u; round < 8u; ++round) {
+        u32 tp = round & 3u;
+        const GpuTexSlot *s = gpu_texcache_lookup(&tc, vram, (u16)tp, 0u, clut, NULL, &stats, &hit);
+        CHECK(s == slots[tp] && hit, "alternating non-MRU lookup hits via hint table");
+    }
+    CHECK(stats.gpu_tex_uploads == 4u && stats.gpu_tex_hits == 8u, "hint hits without extra uploads");
+
+    /* Invalidating one page must bypass stale hint cleanly and re-decode */
+    vram[1u * 64u] = 0x2222u;
+    gpu_texcache_invalidate_vram(&tc, 64u, 0u, 64u, 256u);
+    const GpuTexSlot *s1 = gpu_texcache_lookup(&tc, vram, 1u, 0u, clut, NULL, &stats, &hit);
+    CHECK(s1 != NULL && !hit, "invalidated page misses cleanly despite hint entry");
+    CHECK(((const u16 *)s1->pixels)[0] == gpu_psx_to_rgba5551(0x03E0u), "re-decoded pixel updated");
+
+    gpu_texcache_reset(&tc);
+    for (u32 i = 0u; i < GPU_HW_TEXCACHE_HINT_SIZE; ++i) {
+        CHECK(tc.fast_idx[i] == 0xFFu, "reset clears fast_idx to 0xFF");
+    }
+    gpu_texcache_shutdown(&tc);
+    return 0;
+}
+
 int main(void) {
     u16 *vram = (u16 *)calloc(GPU_HW_VRAM_W * GPU_HW_VRAM_H, sizeof(u16));
     CHECK(vram != NULL, "calloc 1 MiB shadow VRAM");
@@ -602,7 +647,8 @@ int main(void) {
         test_tile_masks_classify(vram) != 0 ||
         test_small_mem_mru_inflight(vram) != 0 ||
         test_texpage_wrap_and_cell_coherence(vram) != 0 ||
-        test_texcache_clut_dirty_victim_priority(vram) != 0) {
+        test_texcache_clut_dirty_victim_priority(vram) != 0 ||
+        test_texcache_hint_table(vram) != 0) {
         free(vram);
         return 1;
     }

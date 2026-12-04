@@ -222,6 +222,7 @@ bool gpu_texcache_init(GpuTexCache *tc, bool allow_rgba8, u32 max_slots) {
     tc->max_slots = max_slots;
     tc->bytes_alloc = 0u;
     tc->byte_budget = max_slots * GPU_HW_TEXPAGE_PIXELS * 4u;
+    memset(tc->fast_idx, 0xFF, sizeof(tc->fast_idx));
     return true;
 }
 
@@ -254,6 +255,7 @@ void gpu_texcache_reset(GpuTexCache *tc) {
     tc->uploads = 0u;
     tc->mru = 0u;
     tc->stalled = false;
+    memset(tc->fast_idx, 0xFF, sizeof(tc->fast_idx));
 }
 
 void gpu_texcache_shutdown(GpuTexCache *tc) {
@@ -291,6 +293,44 @@ void gpu_texcache_invalidate_vram(GpuTexCache *tc, u16 x, u16 y, u16 w, u16 h) {
 static inline bool tw_keys_equal(const GpuTexWindowKey *a, const GpuTexWindowKey *b) {
     return a->mask_x == b->mask_x && a->mask_y == b->mask_y &&
            a->off_x == b->off_x && a->off_y == b->off_y;
+}
+
+static inline bool slot_exact_match(const GpuTexSlot *s, u16 tp_key, u16 clut_norm,
+                                    const GpuTexWindowKey *tw) {
+    return s->valid && !s->texel_dirty && !s->clut_dirty &&
+           s->texpage_key == tp_key && s->clut_attr == clut_norm &&
+           tw_keys_equal(&s->tw, tw);
+}
+
+static inline const GpuTexSlot *slot_hit_return(GpuTexCache *tc, GpuTexSlot *s,
+                                                PsxStats *stats, bool *out_hit) {
+    tc->hits++;
+    if (stats) {
+        stats->gpu_tex_hits++;
+    }
+    if (out_hit) {
+        *out_hit = true;
+    }
+    return slot_touch(tc, s);
+}
+
+static inline u32 texcache_hint_hash(u16 tp_key, u16 clut_norm, const GpuTexWindowKey *tw) {
+    u32 h = ((u32)tp_key * 2654435761u) ^ ((u32)clut_norm * 2246822519u);
+    u32 tw_w = (u32)tw->mask_x | ((u32)tw->mask_y << 5) |
+               ((u32)tw->off_x << 10) | ((u32)tw->off_y << 15);
+    h ^= tw_w * 3266489917u;
+    h ^= (h >> 16);
+    h ^= (h >> 8);
+    return h & (GPU_HW_TEXCACHE_HINT_SIZE - 1u);
+}
+
+static inline void texcache_hint_record(GpuTexCache *tc, u32 h, u32 slot_idx) {
+    u32 h2 = (h + 1u) & (GPU_HW_TEXCACHE_HINT_SIZE - 1u);
+    u8 idx = (u8)slot_idx;
+    if (tc->fast_idx[h] != idx) {
+        tc->fast_idx[h2] = tc->fast_idx[h];
+        tc->fast_idx[h] = idx;
+    }
 }
 
 static void update_slot_clut_footprint(GpuTexSlot *s, u16 clut_norm, u8 eff_depth) {
@@ -394,35 +434,30 @@ const GpuTexSlot *gpu_texcache_lookup(GpuTexCache *tc, const u16 *vram,
     tc->stalled = false;
     u32 nslots = tc->max_slots;
 
-    /* 1. Ultra-fast zero-hash check: MRU slot first, then exact (texpage, clut_attr, tw) scan */
+    /* 1. Ultra-fast zero-hash check: MRU slot, then 2-probe hint table, then full scan */
     {
         GpuTexSlot *s = &tc->slots[tc->mru < nslots ? tc->mru : 0u];
-        if (s->valid && !s->texel_dirty && !s->clut_dirty &&
-            s->texpage_key == tp_key && s->clut_attr == clut_norm &&
-            tw_keys_equal(&s->tw, &tw_norm)) {
-            tc->hits++;
-            if (stats) {
-                stats->gpu_tex_hits++;
-            }
-            if (out_hit) {
-                *out_hit = true;
-            }
-            return slot_touch(tc, s);
+        if (slot_exact_match(s, tp_key, clut_norm, &tw_norm)) {
+            return slot_hit_return(tc, s, stats, out_hit);
+        }
+    }
+    u32 hint_h = texcache_hint_hash(tp_key, clut_norm, &tw_norm);
+    {
+        u8 hi0 = tc->fast_idx[hint_h];
+        if ((u32)hi0 < nslots && slot_exact_match(&tc->slots[hi0], tp_key, clut_norm, &tw_norm)) {
+            return slot_hit_return(tc, &tc->slots[hi0], stats, out_hit);
+        }
+        u8 hi1 = tc->fast_idx[(hint_h + 1u) & (GPU_HW_TEXCACHE_HINT_SIZE - 1u)];
+        if ((u32)hi1 < nslots && slot_exact_match(&tc->slots[hi1], tp_key, clut_norm, &tw_norm)) {
+            texcache_hint_record(tc, hint_h, (u32)hi1);
+            return slot_hit_return(tc, &tc->slots[hi1], stats, out_hit);
         }
     }
     for (u32 i = 0; i < nslots; ++i) {
         GpuTexSlot *s = &tc->slots[i];
-        if (s->valid && !s->texel_dirty && !s->clut_dirty &&
-            s->texpage_key == tp_key && s->clut_attr == clut_norm &&
-            tw_keys_equal(&s->tw, &tw_norm)) {
-            tc->hits++;
-            if (stats) {
-                stats->gpu_tex_hits++;
-            }
-            if (out_hit) {
-                *out_hit = true;
-            }
-            return slot_touch(tc, s);
+        if (slot_exact_match(s, tp_key, clut_norm, &tw_norm)) {
+            texcache_hint_record(tc, hint_h, i);
+            return slot_hit_return(tc, s, stats, out_hit);
         }
     }
 
@@ -434,14 +469,8 @@ const GpuTexSlot *gpu_texcache_lookup(GpuTexCache *tc, const u16 *vram,
             s->texpage_key == tp_key && tw_keys_equal(&s->tw, &tw_norm) &&
             (!has_clut || s->clut_hash == cur_hash)) {
             update_slot_clut_footprint(s, clut_norm, eff_depth);
-            tc->hits++;
-            if (stats) {
-                stats->gpu_tex_hits++;
-            }
-            if (out_hit) {
-                *out_hit = true;
-            }
-            return slot_touch(tc, s);
+            texcache_hint_record(tc, hint_h, i);
+            return slot_hit_return(tc, s, stats, out_hit);
         }
     }
 
@@ -584,6 +613,7 @@ const GpuTexSlot *gpu_texcache_lookup(GpuTexCache *tc, const u16 *vram,
     victim->clut_hash   = cur_hash;
     victim->decode_gen++;
     (void)slot_touch(tc, victim);
+    texcache_hint_record(tc, hint_h, (u32)(victim - tc->slots));
 
     tc->uploads++;
     if (stats) {
