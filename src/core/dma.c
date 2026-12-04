@@ -295,15 +295,22 @@ static u32 dma_step_channel(PsxSystem *sys, u32 ch) {
         u32 nodes = 0u;
         u32 words_sent = 0u;
         u32 buf[256];
+        const u8 *ram = sys->bus.ram;
+        u64 t0 = plat_ticks();
 
-        while (nodes < max_nodes && words_sent < 256u) {
+        while (nodes < max_nodes && words_sent < 1024u) {
             u32 addr = c->madr & 0x1FFFFCu;
             u32 hdr = 0u;
-            bus_dma_read_words(sys, addr, &hdr, 1u);
+            memcpy(&hdr, ram + addr, 4u);
             u32 count = hdr >> 24;
             if (count > 0u) {
-                bus_dma_read_words(sys, (addr + 4u) & 0x1FFFFCu, buf, count);
-                gpu_dma_write_words(sys, buf, count);
+                u32 data_off = (addr + 4u) & 0x1FFFFCu;
+                if (data_off + count * 4u <= PSX_RAM_SIZE) {
+                    memcpy(buf, ram + data_off, (size_t)count * 4u);
+                } else {
+                    bus_dma_read_words(sys, data_off, buf, count);
+                }
+                gpu_dma_write_words_untimed(sys, buf, count);
                 words_sent += count;
             }
             u32 next = hdr & 0x00FFFFFFu;
@@ -311,11 +318,17 @@ static u32 dma_step_channel(PsxSystem *sys, u32 ch) {
             nodes++;
 
             if ((next & 0x00800000u) != 0u) {
+                u32 dt = plat_ticks_to_us(plat_ticks() - t0);
+                sys->stats.us_gpu_dma += dt;
+                sys->stats.us_gpu += dt;
                 dma_complete_channel(sys, ch);
                 return 0u;
             }
         }
 
+        u32 dt = plat_ticks_to_us(plat_ticks() - t0);
+        sys->stats.us_gpu_dma += dt;
+        sys->stats.us_gpu += dt;
         d->running_mask |= (u8)(1u << ch);
         u32 cost = dma_word_cost(sys, ch, words_sent + nodes);
         if (cost < 16u) {

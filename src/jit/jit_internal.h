@@ -87,6 +87,8 @@ void jit_refresh_pins(PsxSystem *sys);
 bool jit_block_add_ram_page(PsxSystem *sys, u16 block_idx, u16 phys_page);
 /* Register a freshly built block's guest code lines in the sub-page SMC filter */
 void jit_block_mark_code(PsxSystem *sys, const JitBlock *b);
+bool jit_detect_multiblock_poll(const PsxSystem *sys, u32 start_pc, u32 br_pc,
+                                u32 target, u16 ram_pages[2], u16 *out_cycles);
 
 /*
  * Core-stub compatibility layer (implemented in cpu_cached.c, compiled on all targets):
@@ -172,10 +174,11 @@ static inline void jit_poll_write_reg(u32 reg, u32 *written_mask) {
 
 /*
  * Per-instruction purity & invariant-input tracker for idle polling loop detection.
- * Rejects side effects, overflow-trapping ops, >2 loads, and unknown opcodes.
+ * Rejects side effects, overflow-trapping ops, >max_loads loads, and unknown opcodes.
  */
 static inline bool jit_poll_step_insn(u32 insn, u32 *live_in_mask,
-                                      u32 *written_mask, u32 *load_count) {
+                                      u32 *written_mask, u32 *load_count,
+                                      u32 max_loads) {
     if (insn == 0u) {
         return true;
     }
@@ -233,7 +236,7 @@ static inline bool jit_poll_step_insn(u32 insn, u32 *live_in_mask,
     }
     if (op >= 0x20u && op <= 0x25u && op != 0x22u) { /* LB / LH / LW / LBU / LHU */
         (*load_count)++;
-        if (*load_count > 2u) {
+        if (*load_count > max_loads) {
             return false;
         }
         jit_poll_read_reg(rs, live_in_mask, *written_mask);

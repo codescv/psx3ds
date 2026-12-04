@@ -1249,6 +1249,89 @@ static int test_idle_and_counted_loops(void) {
         CHECK_TRUE(g_sys[eng].stats.idle_skips == 0u && g_sys[eng].cpu.gpr[R_T0] != 0u,
                    "pointer-chase loop did NOT trigger idle_skip");
     }
+
+    /* 5. Multi-block fall-through pure polling loop (like Psy-Q VSync) */
+    const u32 poll_multi[] = {
+        M_LUI(R_GP, 0x1F80u),
+        M_LUI(R_S0, 0x8001u),
+        M_ORI(R_S0, R_S0, 0x1000u),
+        /* 3 (loop_head): */
+        M_LW(R_T0, 0, R_S0),
+        M_NOP,
+        M_BNE(R_T0, R_ZERO, 5),     /* -> idx 11 (halt) */
+        M_NOP,
+        /* 7 (Block B): */
+        M_LW(R_T1, 0x1110, R_GP),
+        M_NOP,
+        M_BEQ(R_T1, R_ZERO, -7),    /* -> idx 3 (loop_head) */
+        M_NOP,
+        /* 11 (halt): */
+        M_BEQ(R_ZERO, R_ZERO, -1),
+        M_NOP
+    };
+    u32 multi_halt_va = base + 11u * 4u;
+    for (int eng = 1; eng <= 2; ++eng) {
+        test_sys_prepare(&g_sys[eng], base);
+        write_code(&g_sys[eng], 0x10000u, poll_multi, 13u);
+        write_ram32(&g_sys[eng], 0x11000u, 0u);
+        g_sys[eng].timers.t[1].rate_num = 0u;
+        g_sys[eng].timers.t[1].base_value = 0u;
+        g_sys[eng].cpu.cycles_left = 50000;
+        g_sys[eng].cpu.slice_len = 50000;
+        if (eng == 1) {
+            cpu_cached_run(&g_sys[eng]);
+        } else {
+            jit_run(&g_sys[eng]);
+        }
+        CHECK_TRUE(g_sys[eng].stats.idle_skips > 0u && g_sys[eng].cpu.cycles_left <= 0 &&
+                       g_sys[eng].cpu.pc == (base + 3u * 4u),
+                   "multi-block polling loop triggered idle_skip at loop_head");
+
+        /* Setting polled flag MUST exit loop cleanly at halt */
+        write_ram32(&g_sys[eng], 0x11000u, 1u);
+        g_sys[eng].cpu.idle_skip = 0u;
+        g_sys[eng].cpu.gte_scratch[5] = 0u;
+        run_engine_until_halt(&g_sys[eng], eng == 2, multi_halt_va, 1000, 16u);
+        CHECK_TRUE(g_sys[eng].cpu.pc == multi_halt_va && g_sys[eng].cpu.gpr[R_T0] == 1u,
+                   "multi-block polling loop exited cleanly when polled word changed");
+    }
+
+    /* 6. Multi-block loop with live-in mutation ($s1++) MUST NOT trigger idle_skip */
+    const u32 non_idle_multi[] = {
+        M_ORI(R_S1, R_ZERO, 0u),
+        M_LUI(R_S0, 0x8001u),
+        M_ORI(R_S0, R_S0, 0x1000u),
+        /* 3 (loop_head): */
+        M_ADDIU(R_S1, R_S1, 1),
+        M_SLTI(R_T2, R_S1, 10),
+        M_BEQ(R_T2, R_ZERO, 5),     /* -> idx 11 (halt) */
+        M_NOP,
+        /* 7 (Block B): */
+        M_LW(R_T0, 0, R_S0),
+        M_NOP,
+        M_BEQ(R_T0, R_ZERO, -7),    /* -> idx 3 (loop_head) */
+        M_NOP,
+        /* 11 (halt: store-side-effect loop so halt itself is never marked idle): */
+        M_SW(R_S1, 4, R_S0),
+        M_BEQ(R_ZERO, R_ZERO, -2),
+        M_NOP
+    };
+    for (int eng = 1; eng <= 2; ++eng) {
+        test_sys_prepare(&g_sys[eng], base);
+        write_code(&g_sys[eng], 0x10000u, non_idle_multi, 14u);
+        write_ram32(&g_sys[eng], 0x11000u, 0u);
+        write_ram32(&g_sys[eng], 0x11004u, 0u);
+        g_sys[eng].cpu.cycles_left = 200;
+        g_sys[eng].cpu.slice_len = 200;
+        if (eng == 1) {
+            cpu_cached_run(&g_sys[eng]);
+        } else {
+            jit_run(&g_sys[eng]);
+        }
+        CHECK_TRUE(g_sys[eng].stats.idle_skips == 0u && g_sys[eng].cpu.gpr[R_S1] == 10u &&
+                       read_ram32(&g_sys[eng], 0x11004u) == 10u,
+                   "multi-block mutating loop did NOT trigger idle_skip");
+    }
     return 0;
 }
 

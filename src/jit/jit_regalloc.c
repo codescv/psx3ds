@@ -564,7 +564,7 @@ static void scan_check_ds_load(const PsxSystem *sys, u32 start_pc, JitScanResult
 static void scan_detect_loops(const PsxSystem *sys, u32 start_pc, JitScanResult *out) {
     if (!sys->cfg.jit_idle_skip || !out->has_branch || out->ends_step_one ||
         out->ends_unlinked || (out->block_flags & JB_ENDS_LOAD_DS) != 0u ||
-        out->n_insns < 2u || out->n_insns > 14u) {
+        out->n_insns < 2u) {
         return;
     }
 
@@ -583,42 +583,60 @@ static void scan_detect_loops(const PsxSystem *sys, u32 start_pc, JitScanResult 
     } else if (br_op >= 0x04u && br_op <= 0x07u) {
         target = (br->pc + 4u) + (simm << 2);
     }
-    if (target != start_pc) {
+
+    if (target == start_pc) {
+        if (out->n_insns > 14u) {
+            return;
+        }
+
+        /* 1. Counted delay-loop: loop: addiu rX, rX, -1; bne rX, $0, loop; nop */
+        if (out->n_insns == 3u) {
+            u32 i0 = out->insns[0].raw;
+            u32 op0 = i0 >> 26;
+            u32 rs0 = (i0 >> 21) & 31u;
+            u32 rt0 = (i0 >> 16) & 31u;
+            u32 imm0 = i0 & 0xFFFFu;
+            if (op0 == 0x09u && rs0 == rt0 && rt0 != 0u && imm0 == 0xFFFFu &&
+                br_op == 0x05u &&
+                ((br_rs == rt0 && br_rt == 0u) || (br_rt == rt0 && br_rs == 0u)) &&
+                ds->raw == 0u) {
+                out->counted_loop = true;
+                out->counted_reg = (u8)rt0;
+                return;
+            }
+        }
+
+        /* 2. Single-block pure polling idle loop (<= 2 loads, invariant inputs) */
+        u32 live_in_mask = 0u;
+        u32 written_mask = 0u;
+        u32 load_count = 0u;
+
+        for (u32 i = 0u; i < out->n_insns; ++i) {
+            if (!jit_poll_step_insn(out->insns[i].raw, &live_in_mask, &written_mask,
+                                    &load_count, 2u)) {
+                return;
+            }
+        }
+        if ((live_in_mask & written_mask) != 0u) {
+            return;
+        }
+
+        out->block_flags |= JB_IDLE_LOOP;
+        out->idle_loop_head = start_pc;
+        out->idle_loop_cycles = out->total_cycles;
         return;
     }
 
-    /* 1. Counted delay-loop: loop: addiu rX, rX, -1; bne rX, $0, loop; nop */
-    if (out->n_insns == 3u) {
-        u32 i0 = out->insns[0].raw;
-        u32 op0 = i0 >> 26;
-        u32 rs0 = (i0 >> 21) & 31u;
-        u32 rt0 = (i0 >> 16) & 31u;
-        u32 imm0 = i0 & 0xFFFFu;
-        if (op0 == 0x09u && rs0 == rt0 && rt0 != 0u && imm0 == 0xFFFFu &&
-            br_op == 0x05u &&
-            ((br_rs == rt0 && br_rt == 0u) || (br_rt == rt0 && br_rs == 0u)) &&
-            ds->raw == 0u) {
-            out->counted_loop = true;
-            out->counted_reg = (u8)rt0;
-            return;
+    /* 3. Multi-block fall-through pure polling idle loop (up to 96 bytes, <= 4 loads) */
+    if (out->n_insns <= 24u && target < start_pc) {
+        u16 loop_cyc = 0u;
+        if (jit_detect_multiblock_poll(sys, start_pc, br->pc, target,
+                                       out->ram_pages, &loop_cyc)) {
+            out->block_flags |= JB_IDLE_LOOP;
+            out->idle_loop_head = target;
+            out->idle_loop_cycles = loop_cyc;
         }
     }
-
-    /* 2. Pure polling idle loop (<= 2 loads, all live-in registers loop-invariant) */
-    u32 live_in_mask = 0u;
-    u32 written_mask = 0u;
-    u32 load_count = 0u;
-
-    for (u32 i = 0u; i < out->n_insns; ++i) {
-        if (!jit_poll_step_insn(out->insns[i].raw, &live_in_mask, &written_mask, &load_count)) {
-            return;
-        }
-    }
-    if ((live_in_mask & written_mask) != 0u) {
-        return;
-    }
-
-    out->block_flags |= JB_IDLE_LOOP;
 }
 
 void jit_scan_block_limit(const PsxSystem *sys, u32 start_pc, u32 max_insns, JitScanResult *out) {

@@ -2289,48 +2289,61 @@ static void decode_cached_op(u32 insn, u32 pc, u16 cyc_before, u16 flags, Cached
 
 /* Detect idle spin-loops & counted loops per ARCHITECTURE.md §5.10 */
 static void analyze_cached_loop(const PsxSystem *sys, JitBlock *b, CachedOp *ops,
-                                const u32 *raw, u32 n) {
-    if (!sys->cfg.jit_idle_skip || n < 2u || n > 14u) {
+                                const u32 *raw, u32 n, u16 ram_pages[2]) {
+    if (!sys->cfg.jit_idle_skip || n < 2u) {
         return;
     }
     CachedOp *br = &ops[n - 2u];
     CachedOp *ds = &ops[n - 1u];
 
-    bool is_self_target = false;
+    u32 target = 0xFFFFFFFFu;
     if (br->op == COP_J || br->op == COP_BEQ || br->op == COP_BNE ||
         br->op == COP_BLEZ || br->op == COP_BGTZ ||
         br->op == COP_BLTZ || br->op == COP_BGEZ) {
-        is_self_target = (br->imm == b->pc);
-    }
-    if (!is_self_target) {
-        return;
+        target = br->imm;
     }
 
-    /* Exact counted loop: loop: addiu rX, rX, -1; bne rX, $zero, loop; nop */
-    if (n == 3u && ops[0].op == COP_ADDIU && ops[0].rs == ops[0].rt &&
-        ops[0].rt != 0u && ops[0].imm == 0xFFFFFFFFu &&
-        ((br->op == COP_BNE && ((br->rs == ops[0].rt && br->rt == 0u) ||
-                                (br->rt == ops[0].rt && br->rs == 0u)))) &&
-        ds->op == COP_NOP) {
-        ops[0].flags |= CF_COUNTED_DEC;
-        return;
-    }
-
-    /* Pure polling idle loop (<= 2 loads, all live-in registers loop-invariant) */
-    u32 live_in_mask = 0u;
-    u32 written_mask = 0u;
-    u32 load_count = 0u;
-
-    for (u32 i = 0u; i < n; ++i) {
-        if (!jit_poll_step_insn(raw[i], &live_in_mask, &written_mask, &load_count)) {
+    if (target == b->pc) {
+        if (n > 14u) {
             return;
         }
-    }
-    if ((live_in_mask & written_mask) != 0u) {
+
+        /* Exact counted loop: loop: addiu rX, rX, -1; bne rX, $zero, loop; nop */
+        if (n == 3u && ops[0].op == COP_ADDIU && ops[0].rs == ops[0].rt &&
+            ops[0].rt != 0u && ops[0].imm == 0xFFFFFFFFu &&
+            ((br->op == COP_BNE && ((br->rs == ops[0].rt && br->rt == 0u) ||
+                                    (br->rt == ops[0].rt && br->rs == 0u)))) &&
+            ds->op == COP_NOP) {
+            ops[0].flags |= CF_COUNTED_DEC;
+            return;
+        }
+
+        /* Single-block pure polling idle loop (<= 2 loads, invariant inputs) */
+        u32 live_in_mask = 0u;
+        u32 written_mask = 0u;
+        u32 load_count = 0u;
+
+        for (u32 i = 0u; i < n; ++i) {
+            if (!jit_poll_step_insn(raw[i], &live_in_mask, &written_mask, &load_count, 2u)) {
+                return;
+            }
+        }
+        if ((live_in_mask & written_mask) != 0u) {
+            return;
+        }
+
+        b->flags |= JB_IDLE_LOOP;
+        b->_pad = b->cycles;
         return;
     }
 
-    b->flags |= JB_IDLE_LOOP;
+    if (n <= 24u && target < b->pc) {
+        u16 loop_cyc = 0u;
+        if (jit_detect_multiblock_poll(sys, b->pc, br->pc, target, ram_pages, &loop_cyc)) {
+            b->flags |= JB_IDLE_LOOP;
+            b->_pad = loop_cyc;
+        }
+    }
 }
 
 static JitBlock *cached_compile_block(PsxSystem *sys, u32 start_pc) {
@@ -2440,6 +2453,8 @@ static JitBlock *cached_compile_block(PsxSystem *sys, u32 start_pc) {
     b->flags = JB_CACHED_OP;
     b->_pad = 0u;
 
+    u16 ram_pages[2] = { JIT_PAGE_NONE, JIT_PAGE_NONE };
+
     if (emit_step_fallback || n_insns == 0u) {
         ops[0].op = COP_STEP_FALLBACK;
         ops[0].rs = ops[0].rt = ops[0].rd = 0u;
@@ -2457,6 +2472,9 @@ static JitBlock *cached_compile_block(PsxSystem *sys, u32 start_pc) {
         b->n_insns = 1u;
         b->cycles = 0u;
         b->code_bytes = 2u * (u32)sizeof(CachedOp);
+        if (is_ram) {
+            ram_pages[0] = (u16)((start_pc & PSX_RAM_MASK) >> 12);
+        }
     } else {
         u32 mem_so_far = 0u;
         bool has_branch = (n_insns >= 2u) && mips_is_branch(raw[n_insns - 2u]);
@@ -2485,18 +2503,25 @@ static JitBlock *cached_compile_block(PsxSystem *sys, u32 start_pc) {
         b->cycles = jit_scale_cycles(&sys->cfg, n_insns, n_mem);
         b->code_bytes = (n_insns + 1u) * (u32)sizeof(CachedOp);
 
-        analyze_cached_loop(sys, b, ops, raw, n_insns);
+        if (is_ram) {
+            u32 byte_span = (b->n_insns > 0u ? (u32)b->n_insns : 1u) * 4u;
+            u16 p0 = (u16)((start_pc & PSX_RAM_MASK) >> 12);
+            u16 p1 = (u16)(((start_pc + byte_span - 1u) & PSX_RAM_MASK) >> 12);
+            ram_pages[0] = p0;
+            if (p1 != p0) {
+                ram_pages[1] = p1;
+            }
+        }
+        analyze_cached_loop(sys, b, ops, raw, n_insns, ram_pages);
     }
 
     j->code_ptr = (u8 *)ops + b->code_bytes;
 
     if (is_ram) {
-        u32 byte_span = (b->n_insns > 0u ? (u32)b->n_insns : 1u) * 4u;
-        u16 p0 = (u16)((start_pc & PSX_RAM_MASK) >> 12);
-        u16 p1 = (u16)(((start_pc + byte_span - 1u) & PSX_RAM_MASK) >> 12);
-        (void)jit_block_add_ram_page(sys, b_idx, p0);
-        if (p1 != p0) {
-            (void)jit_block_add_ram_page(sys, b_idx, p1);
+        for (u32 k = 0u; k < 2u; ++k) {
+            if (ram_pages[k] != JIT_PAGE_NONE) {
+                (void)jit_block_add_ram_page(sys, b_idx, ram_pages[k]);
+            }
         }
         jit_block_mark_code(sys, b);
         j->tab_ram[BLOCKTAB_RAM_IDX(start_pc)] = b;
@@ -2518,7 +2543,8 @@ void cpu_cached_run(PsxSystem *sys) {
     JitState *j = &sys->jit;
 
     if (!j->tab_ram || !j->tab_bios || !j->mem.rw) {
-        while (c->cycles_left > 0 && !sys->quit) {
+        c->gte_scratch[7] = 0u;
+    while (c->cycles_left > 0 && !sys->quit) {
             jit_step_one_wrap(sys);
         }
         c->exit_reason = PSX_EXIT_EVENTS;
@@ -2628,6 +2654,7 @@ void cpu_cached_run(PsxSystem *sys) {
 #  define CACHED_DISPATCH() goto L_SWITCH
 #endif
 
+    c->gte_scratch[7] = 0u;
     while (c->cycles_left > 0 && !sys->quit) {
         if (c->in_delay_slot != 0u || c->load_delay_reg != 0u) {
             jit_step_until_clean_wrap(sys);
@@ -3365,11 +3392,25 @@ void cpu_cached_run(PsxSystem *sys) {
         sys->stats.cycles_total += (u64)b->cycles;
         sys->stats.insns_total += (u64)b->n_insns;
 
-        if ((b->flags & JB_IDLE_LOOP) != 0u && next_pc == b->pc && pend_reg == 0u) {
-            c->idle_skip = 1u;
-            c->cycles_left = 0;
-            sys->stats.idle_skips++;
-            break;
+        if ((b->flags & JB_IDLE_LOOP) != 0u && pend_reg == 0u) {
+            if (next_pc == b->pc) {
+                c->idle_skip = 1u;
+                c->cycles_left = 0;
+                sys->stats.idle_skips++;
+                break;
+            }
+            if (has_branch && branch_taken && b->_pad > 0u) {
+                if (c->gte_scratch[5] == next_pc &&
+                    (u32)((s32)c->gte_scratch[6] - c->cycles_left) == (u32)b->_pad) {
+                    c->gte_scratch[5] = 0u;
+                    c->idle_skip = 1u;
+                    c->cycles_left = 0;
+                    sys->stats.idle_skips++;
+                    break;
+                }
+                c->gte_scratch[5] = next_pc;
+                c->gte_scratch[6] = (u32)c->cycles_left;
+            }
         }
     }
     } /* while (cycles_left > 0) */

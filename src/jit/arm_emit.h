@@ -417,6 +417,8 @@ typedef struct JitScanResult {
     bool           ends_unlinked;    /* MTC0 SR/CAUSE or RFE */
     bool           counted_loop;     /* loop: addiu rX, rX, -1; bne rX, $0, loop; nop */
     u8             counted_reg;
+    u16            idle_loop_cycles; /* total loop iteration cycles (single or multi-block) */
+    u32            idle_loop_head;   /* target loop header PC when JB_IDLE_LOOP is set */
     s8             slot_to_mips[JIT_NUM_SLOTS];
     s8             mips_to_slot[32];
 } JitScanResult;

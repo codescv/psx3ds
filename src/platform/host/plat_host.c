@@ -23,6 +23,14 @@ u64 plat_time_us(void) {
     return (u64)ts.tv_sec * 1000000ULL + (u64)(ts.tv_nsec / 1000L);
 }
 
+u64 plat_ticks(void) {
+    return plat_time_us();
+}
+
+u32 plat_ticks_to_us(u64 ticks) {
+    return (u32)ticks;
+}
+
 /* --------------------------------------------------------------------------
  * Video Capture & Periodic Frame Dump
  * -------------------------------------------------------------------------- */

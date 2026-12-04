@@ -21,6 +21,8 @@ typedef struct PsxHostKeys {
 } PsxHostKeys;
 
 u64  plat_time_us(void);
+u64  plat_ticks(void);
+u32  plat_ticks_to_us(u64 ticks);
 
 void plat_video_present(const u16 *rgb555, u16 w, u16 h, u16 pitch_px, bool is24);
 void plat_audio_push(const s16 *stereo, u32 frames);

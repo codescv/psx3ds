@@ -338,11 +338,14 @@ static void exec_gp0_polygon(PsxSystem *sys, u8 cmd) {
     if (is_tex) {
         u32 td_bit = (g->tex_disable && ((tpage & 0x0800u) != 0u)) ? 1u : 0u;
         g->gpustat = (g->gpustat & ~0x81FFu) | (u32)(tpage & 0x01FFu) | (td_bit << 15);
-        g->env.texpage_e1 = (u16)((g->env.texpage_e1 & ~0x09FFu) |
-                                  (tpage & 0x01FFu) |
-                                  (td_bit ? 0x0800u : 0u));
-        if (g->be && g->be->set_draw_env) {
-            g->be->set_draw_env(g->be_self, &g->env);
+        u16 new_tp = (u16)((g->env.texpage_e1 & ~0x09FFu) |
+                           (tpage & 0x01FFu) |
+                           (td_bit ? 0x0800u : 0u));
+        if (new_tp != g->env.texpage_e1) {
+            g->env.texpage_e1 = new_tp;
+            if (g->be && g->be->set_draw_env) {
+                g->be->set_draw_env(g->be_self, &g->env);
+            }
         }
     }
 
@@ -812,15 +815,49 @@ void gpu_gp0_write(PsxSystem *sys, u32 word) {
     }
 }
 
+void gpu_dma_write_words_untimed(PsxSystem *sys, const u32 *src, u32 n) {
+    if (!sys || !src) {
+        return;
+    }
+    PsxGpu *g = &sys->gpu;
+    u32 i = 0u;
+    while (i < n) {
+        if (g->st == GP0_IDLE) {
+            u32 w0 = src[i];
+            u8 op = (u8)(w0 >> 24);
+            u8 need = s_gp0_len[op];
+            if (need <= 1u) {
+                g->cmd = op;
+                g->fifo[0] = w0;
+                g->fifo_n = 1u;
+                g->fifo_need = need;
+                exec_gp0_packet(sys);
+                i++;
+                continue;
+            }
+            if (i + (u32)need <= n) {
+                g->cmd = op;
+                g->fifo_n = need;
+                g->fifo_need = need;
+                for (u32 k = 0u; k < (u32)need; k++) {
+                    g->fifo[k] = src[i + k];
+                }
+                exec_gp0_packet(sys);
+                i += (u32)need;
+                continue;
+            }
+        }
+        gpu_gp0_write(sys, src[i++]);
+    }
+}
+
 void gpu_dma_write_words(PsxSystem *sys, const u32 *src, u32 n) {
     if (!sys || !src) {
         return;
     }
-    u64 t0 = plat_time_us();
-    for (u32 i = 0u; i < n; i++) {
-        gpu_gp0_write(sys, src[i]);
-    }
-    u32 dt = (u32)(plat_time_us() - t0);
+    u64 t0 = plat_ticks();
+    gpu_dma_write_words_untimed(sys, src, n);
+    u32 dt = plat_ticks_to_us(plat_ticks() - t0);
     sys->stats.us_gpu_dma += dt;
     sys->stats.us_gpu += dt;
 }

@@ -25,6 +25,14 @@ u64 plat_time_us(void) {
     return (u64)(svcGetSystemTick() * 1000000ULL / SYSCLOCK_ARM11);
 }
 
+u64 plat_ticks(void) {
+    return svcGetSystemTick();
+}
+
+u32 plat_ticks_to_us(u64 ticks) {
+    return (u32)((ticks * 1000000ULL) / SYSCLOCK_ARM11);
+}
+
 /*
  * Software rasterizer presenter onto 3DS 400x240 Top Screen (rotated 240x400 BGR8).
  * Supports both 15bpp PSX 0BGR555 and packed 24bpp PSX RGB888 with pitch_px*2 byte stride.

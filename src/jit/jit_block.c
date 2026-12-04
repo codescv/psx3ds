@@ -142,6 +142,209 @@ static bool jit_block_peek_branch_target(const PsxSystem *sys, const JitBlock *b
     return true;
 }
 
+static bool jit_idle_prefix_range(const PsxSystem *sys, const JitBlock *b,
+                                  u32 *out_phys, u32 *out_len) {
+    if ((b->flags & JB_IDLE_LOOP) == 0u || b->n_insns < 2u || !jit_pc_is_ram(sys, b->pc)) {
+        return false;
+    }
+    u32 br_pc = b->pc + ((u32)b->n_insns - 2u) * 4u;
+    u32 insn = 0u;
+    if (!jit_peek_word(sys, br_pc, &insn)) {
+        return false;
+    }
+    u32 op = insn >> 26;
+    u32 rt = (insn >> 16) & 31u;
+    u32 t = 0u;
+    if (op == 0x02u) {
+        t = ((br_pc + 4u) & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2);
+    } else if ((op == 0x01u && (rt & 0x1Eu) != 0x10u) || (op >= 0x04u && op <= 0x07u)) {
+        t = (br_pc + 4u) + ((u32)(s32)(s16)(insn & 0xFFFFu) << 2);
+    } else {
+        return false;
+    }
+    if (t >= b->pc || (b->pc - t) > 96u || !jit_pc_is_ram(sys, t)) {
+        return false;
+    }
+    *out_phys = t & JIT_RAM_OFF_MASK;
+    *out_len = b->pc - t;
+    return true;
+}
+
+static bool jit_insn_is_branch(u32 insn) {
+    u32 op = insn >> 26;
+    if (op >= 1u && op <= 7u) {
+        return true;
+    }
+    if (op == 0u) {
+        u32 fn = insn & 63u;
+        return fn == 0x08u || fn == 0x09u;
+    }
+    return op == 0x12u && ((insn >> 21) & 31u) == 0x08u;
+}
+
+static bool jit_insn_is_delayed_load_any(u32 insn) {
+    u32 op = insn >> 26;
+    u32 rs = (insn >> 21) & 31u;
+    u32 rt = (insn >> 16) & 31u;
+    if (op >= 0x20u && op <= 0x26u) {
+        return rt != 0u;
+    }
+    if (op == 0x10u && rs == 0x00u) {
+        return rt != 0u;
+    }
+    if (op == 0x12u && (rs == 0x00u || rs == 0x02u)) {
+        return rt != 0u;
+    }
+    return false;
+}
+
+static bool jit_add_ram_page_pair(u16 pages[2], u16 phys_page) {
+    if (pages[0] == phys_page || pages[1] == phys_page) {
+        return true;
+    }
+    if (pages[0] == JIT_PAGE_NONE) {
+        pages[0] = phys_page;
+        return true;
+    }
+    if (pages[1] == JIT_PAGE_NONE) {
+        pages[1] = phys_page;
+        return true;
+    }
+    return false;
+}
+
+bool jit_detect_multiblock_poll(const PsxSystem *sys, u32 start_pc, u32 br_pc,
+                                u32 target, u16 ram_pages[2], u16 *out_cycles) {
+    u32 end_pc = br_pc + 8u;
+    if (!sys || !out_cycles || target >= start_pc || (end_pc - target) > 96u ||
+        (target & 3u) != 0u || jit_is_pinned_pc(sys, target)) {
+        return false;
+    }
+
+    bool start_is_ram = jit_pc_is_ram(sys, start_pc);
+    if (start_is_ram) {
+        if (!jit_pc_is_ram(sys, target)) {
+            return false;
+        }
+    } else if (!jit_pc_is_bios(start_pc) || !jit_pc_is_bios(target)) {
+        return false;
+    }
+
+    u16 trial_pages[2] = { ram_pages[0], ram_pages[1] };
+    u32 live_in_mask = 0u;
+    u32 written_mask = 0u;
+    u32 load_count = 0u;
+    u32 loop_cycles = 0u;
+    u32 sub_insns = 0u;
+    u32 sub_mems = 0u;
+    bool saw_start_boundary = false;
+
+    u32 pc = target;
+    while (pc <= br_pc) {
+        if (start_is_ram) {
+            if (!jit_pc_is_ram(sys, pc) ||
+                !jit_add_ram_page_pair(trial_pages, (u16)((pc & PSX_RAM_MASK) >> 12))) {
+                return false;
+            }
+        } else if (!jit_pc_is_bios(pc)) {
+            return false;
+        }
+
+        if (pc == start_pc) {
+            if (sub_insns != 0u) {
+                return false;
+            }
+            saw_start_boundary = true;
+        }
+
+        u32 raw = 0u;
+        if (!jit_peek_word(sys, pc, &raw)) {
+            return false;
+        }
+
+        if (jit_insn_is_branch(raw)) {
+            u32 ds_pc = pc + 4u;
+            u32 ds_raw = 0u;
+            if (jit_is_pinned_pc(sys, ds_pc) || !jit_peek_word(sys, ds_pc, &ds_raw) ||
+                jit_insn_is_branch(ds_raw)) {
+                return false;
+            }
+            if (start_is_ram) {
+                if (!jit_pc_is_ram(sys, ds_pc) ||
+                    !jit_add_ram_page_pair(trial_pages, (u16)((ds_pc & PSX_RAM_MASK) >> 12))) {
+                    return false;
+                }
+            } else if (!jit_pc_is_bios(ds_pc)) {
+                return false;
+            }
+
+            if (pc == br_pc) {
+                if (!jit_poll_step_insn(raw, &live_in_mask, &written_mask, &load_count, 4u) ||
+                    !jit_poll_step_insn(ds_raw, &live_in_mask, &written_mask, &load_count, 4u)) {
+                    return false;
+                }
+                sub_insns += 2u;
+                if ((ds_raw >> 26) >= 0x20u && (ds_raw >> 26) <= 0x3Bu) {
+                    sub_mems++;
+                }
+                loop_cycles += jit_scale_cycles(&sys->cfg, sub_insns, sub_mems);
+                pc += 8u;
+                break;
+            }
+
+            if (ds_pc >= br_pc || ds_pc == start_pc || jit_insn_is_delayed_load_any(ds_raw)) {
+                return false;
+            }
+            u32 op = raw >> 26;
+            u32 rt = (raw >> 16) & 31u;
+            bool cond_ok = (op == 0x01u && (rt & 0x1Eu) != 0x10u) ||
+                           (op >= 0x04u && op <= 0x07u);
+            if (!cond_ok) {
+                return false;
+            }
+            u32 bt = (pc + 4u) + ((u32)(s32)(s16)(raw & 0xFFFFu) << 2);
+            if (bt >= target && bt < end_pc) {
+                return false;
+            }
+            if (!jit_poll_step_insn(raw, &live_in_mask, &written_mask, &load_count, 4u) ||
+                !jit_poll_step_insn(ds_raw, &live_in_mask, &written_mask, &load_count, 4u)) {
+                return false;
+            }
+            sub_insns += 2u;
+            if ((ds_raw >> 26) >= 0x20u && (ds_raw >> 26) <= 0x3Bu) {
+                sub_mems++;
+            }
+            loop_cycles += jit_scale_cycles(&sys->cfg, sub_insns, sub_mems);
+            sub_insns = 0u;
+            sub_mems = 0u;
+            pc += 8u;
+        } else {
+            if (pc == br_pc || jit_is_pinned_pc(sys, pc)) {
+                return false;
+            }
+            if (!jit_poll_step_insn(raw, &live_in_mask, &written_mask, &load_count, 4u)) {
+                return false;
+            }
+            sub_insns++;
+            if ((raw >> 26) >= 0x20u && (raw >> 26) <= 0x3Bu) {
+                sub_mems++;
+            }
+            pc += 4u;
+        }
+    }
+
+    if (pc != end_pc || !saw_start_boundary || load_count == 0u ||
+        (live_in_mask & written_mask) != 0u ||
+        loop_cycles == 0u || loop_cycles > 0xFFFFu) {
+        return false;
+    }
+
+    ram_pages[0] = trial_pages[0];
+    ram_pages[1] = trial_pages[1];
+    *out_cycles = (u16)loop_cycles;
+    return true;
+}
+
 void jit_block_mark_code(PsxSystem *sys, const JitBlock *b) {
     if (!sys || !b) {
         return;
@@ -154,6 +357,10 @@ void jit_block_mark_code(PsxSystem *sys, const JitBlock *b) {
     if (jit_block_peek_branch_target(sys, b, &t)) {
         jit_mask_mark(j, t, 4u);
     }
+    u32 pre_len = 0u;
+    if (jit_idle_prefix_range(sys, b, &t, &pre_len)) {
+        jit_mask_mark(j, t, pre_len);
+    }
 }
 
 static bool jit_block_overlaps(const PsxSystem *sys, const JitBlock *b, u32 w, u32 wlen) {
@@ -163,6 +370,10 @@ static bool jit_block_overlaps(const PsxSystem *sys, const JitBlock *b, u32 w, u
     }
     u32 t = 0u;
     if (jit_block_peek_branch_target(sys, b, &t) && jit_ram_overlap(t, 4u, w, wlen)) {
+        return true;
+    }
+    u32 pre_len = 0u;
+    if (jit_idle_prefix_range(sys, b, &t, &pre_len) && jit_ram_overlap(t, pre_len, w, wlen)) {
         return true;
     }
     return false;

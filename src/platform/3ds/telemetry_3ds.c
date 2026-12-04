@@ -47,6 +47,8 @@ static u32                g_max_paced_us = 0u;
 static u32                g_max_g_beg_us = 0u;
 static u32                g_max_g_pre_us = 0u;
 static u32                g_max_aud_p_us = 0u;
+static u32                g_dumped_srd_pcs[8];
+static u32                g_dumped_srd_n = 0u;
 
 static char *trim_ws(char *s) {
     while (*s && isspace((unsigned char)*s)) {
@@ -367,6 +369,7 @@ void ctr_telemetry_on_boot(PsxSystem *sys, const CtrHwInfo *hw, const char *game
     bus_slow_read_prof_reset(&sys->bus);
     u64 now_us = plat_time_us();
     reset_window(now_us);
+    g_dumped_srd_n = 0u;
     CtrAudioTelemetry aud;
     ctr_audio_get_telemetry(sys, &aud);
 
@@ -541,6 +544,47 @@ void ctr_telemetry_frame(PsxSystem *sys, const CtrHwInfo *hw) {
                 if ((size_t)pos + 4u < sizeof(spkt)) {
                     pos += snprintf(spkt + pos, sizeof(spkt) - (size_t)pos, "]}\n");
                     send_packet_nonblock(spkt, pos, false, true, false);
+                }
+            }
+            if (n > 0u && top[0].count >= 50000u) {
+                u32 spc = top[0].sample_pc;
+                bool seen = false;
+                for (u32 k = 0u; k < g_dumped_srd_n; k++) {
+                    if (g_dumped_srd_pcs[k] == spc) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen && g_dumped_srd_n < 8u) {
+                    g_dumped_srd_pcs[g_dumped_srd_n++] = spc;
+                    u32 base_pc = (spc & ~3u) - 24u;
+                    bool seg_ok = (base_pc < 0x20000000u) ||
+                                  (base_pc >= 0x80000000u && base_pc < 0xC0000000u);
+                    u32 phys = base_pc & 0x1FFFFFFFu;
+                    const u8 *src = NULL;
+                    u32 src_mask = 0u;
+                    if (seg_ok && phys < PSX_RAM_SIZE && sys->bus.ram) {
+                        src = sys->bus.ram;
+                        src_mask = PSX_RAM_MASK;
+                    } else if (seg_ok && phys >= PSX_BIOS_PHYS &&
+                               phys < (PSX_BIOS_PHYS + PSX_BIOS_SIZE) && sys->bus.bios) {
+                        src = sys->bus.bios;
+                        src_mask = PSX_BIOS_MASK;
+                    }
+                    if (src) {
+                        char hexbuf[160];
+                        int hp = 0;
+                        for (u32 wi = 0u; wi < 16u && (size_t)hp + 12u < sizeof(hexbuf); wi++) {
+                            u32 w = 0u;
+                            u32 off = (phys + wi * 4u) & src_mask;
+                            memcpy(&w, src + off, 4u);
+                            hp += snprintf(hexbuf + hp, sizeof(hexbuf) - (size_t)hp,
+                                           "%s%08X", (wi > 0u) ? " " : "", (unsigned)w);
+                        }
+                        plat_log("[SRD_CODE] a=0x%08X pc=0x%08X cnt=%u start=0x%08X: %s\n",
+                                 (unsigned)top[0].sample_addr, (unsigned)spc,
+                                 (unsigned)top[0].count, (unsigned)base_pc, hexbuf);
+                    }
                 }
             }
         }

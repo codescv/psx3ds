@@ -488,7 +488,12 @@ static u32 bus_read_slow_common(PsxCpu *c, u32 a, u32 width) {
     PsxBus *b = &sys->bus;
     sys->stats.slow_reads++;
     if (PSX_UNLIKELY(b->srd_prof_enabled)) {
-        bus_record_slow_read(b, a, c->pc);
+        u32 pc = c->pc;
+        if (c->in_jit != 0u && c->gte_scratch[7] != 0u) {
+            pc = c->gte_scratch[7];
+            c->gte_scratch[7] = 0u;
+        }
+        bus_record_slow_read(b, a, pc);
     }
 
     if (PSX_UNLIKELY(psx_addr_fault(c, a, width))) {

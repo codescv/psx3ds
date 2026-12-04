@@ -200,7 +200,9 @@ static void timer_apply_hits(PsxSystem *sys, u32 idx, u64 hits_tgt, u64 hits_fff
  * and advances `base_tick` by exact whole timer ticks so sub-tick phase is never lost.
  */
 static u16 timer_sync(PsxSystem *sys, u32 idx, psx_tick_t now, bool force_reanchor) {
-    timer_refresh_rate(sys, idx);
+    if (idx == 0u) {
+        timer_refresh_rate(sys, idx);
+    }
     u32 rate_num = sys->timers.t[idx].rate_num;
     u32 rate_den = sys->timers.t[idx].rate_den;
 
@@ -551,6 +553,9 @@ static u32 timers_mmio_read(PsxSystem *sys, u32 addr, u32 width) {
     }
     u32 reg = (off >> 2) & 3u;
     u32 shift = (addr & 3u) * 8u;
+    if (reg == 0u && idx == 1u && sys->timers.t[1].rate_num == 0u) {
+        return ((sys->timers.t[1].base_value & 0xFFFFu) >> shift) & tmr_width_mask(width);
+    }
     psx_tick_t now = sched_now(sys);
     u32 val = 0u;
 

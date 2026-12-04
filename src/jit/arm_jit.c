@@ -415,6 +415,8 @@ static void emit_all_cold_stubs(Emitter *e, const JitRegAlloc *ra,
                                  : ((s->width == 2u)
                                         ? (const void *)(uintptr_t)jit_read16_slow_wrap
                                         : (const void *)(uintptr_t)jit_read32_slow_wrap);
+            emit_const(e, ARM_R2, s->pc);
+            emit_str_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 28);
             emit_mov_reg(e, ARM_R0, JIT_REG_CPU);
             emit_call(e, fn, true);
             emit_ldr_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, PSX_OFF_JIT_ABORT);
@@ -497,7 +499,7 @@ static void emit_static_link(Emitter *e, const PsxSystem *sys,
                              u32 start_pc, const u16 parent_pages[2],
                              bool ends_unlinked, u16 lbl_entry_fast,
                              u16 lbl_exit_stub, bool idle_backedge,
-                             u32 target_pc) {
+                             u16 idle_loop_cycles, u32 target_pc) {
     if (idle_backedge && target_pc == start_pc) {
         emit_const(e, ARM_R0, 1u);
         emit_str_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, PSX_OFF_IDLE_SKIP);
@@ -508,6 +510,36 @@ static void emit_static_link(Emitter *e, const PsxSystem *sys,
         emit_str_imm(e, ARM_CC_AL, ARM_R3, ARM_R2, (s32)offsetof(PsxSystem, stats.idle_skips));
         emit_b_label(e, ARM_CC_AL, lbl_exit_stub);
         return;
+    }
+
+    if (idle_backedge && target_pc != start_pc && idle_loop_cycles > 0u) {
+        u16 lbl_no_skip = arm_label_create(e);
+        emit_const(e, ARM_R0, target_pc);
+        emit_ldr_imm(e, ARM_CC_AL, ARM_R1, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 20);
+        emit_cmp_reg(e, ARM_CC_AL, ARM_R1, ARM_R0);
+        emit_b_label(e, ARM_CC_NE, lbl_no_skip);
+
+        emit_ldr_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 24);
+        emit_alu_reg(e, ARM_CC_AL, ARM_OP_SUB, 0u, ARM_R1, ARM_R2, JIT_REG_CYC);
+        emit_const(e, ARM_R3, idle_loop_cycles);
+        emit_cmp_reg(e, ARM_CC_AL, ARM_R1, ARM_R3);
+        emit_b_label(e, ARM_CC_NE, lbl_no_skip);
+
+        emit_const(e, ARM_R1, 0u);
+        emit_str_imm(e, ARM_CC_AL, ARM_R1, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 20);
+        emit_str_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, PSX_OFF_PC);
+        emit_const(e, ARM_R1, 1u);
+        emit_str_imm(e, ARM_CC_AL, ARM_R1, JIT_REG_CPU, PSX_OFF_IDLE_SKIP);
+        emit_const(e, JIT_REG_CYC, 0u);
+        emit_ldr_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, PSX_OFF_SYS);
+        emit_ldr_imm(e, ARM_CC_AL, ARM_R3, ARM_R2, (s32)offsetof(PsxSystem, stats.idle_skips));
+        emit_alu_imm_enc(e, ARM_CC_AL, ARM_OP_ADD, 0u, ARM_R3, ARM_R3, 1u);
+        emit_str_imm(e, ARM_CC_AL, ARM_R3, ARM_R2, (s32)offsetof(PsxSystem, stats.idle_skips));
+        emit_branch_rx(e, ARM_CC_AL, (const void *)jit_exit);
+
+        arm_label_bind(e, lbl_no_skip);
+        emit_str_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 20);
+        emit_str_imm(e, ARM_CC_AL, JIT_REG_CYC, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 24);
     }
 
     if (ends_unlinked || ((target_pc & 3u) != 0u)) {
@@ -992,7 +1024,7 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
         emit_str_imm(&e, ARM_CC_AL, ARM_R3, ARM_R2, (s32)offsetof(PsxSystem, stats.idle_skips));
 
         emit_static_link(&e, sys, start_pc, scan.ram_pages, false,
-                         lbl_entry_fast, lbl_exit_stub, false, start_pc + 12u);
+                         lbl_entry_fast, lbl_exit_stub, false, 0u, start_pc + 12u);
         arm_label_bind(&e, lbl_no_fold);
     }
 
@@ -1863,11 +1895,12 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
 
         if (br_kind == BR_NONE) {
             emit_static_link(&e, sys, start_pc, scan.ram_pages, scan.ends_unlinked,
-                             lbl_entry_fast, lbl_exit_stub, false,
+                             lbl_entry_fast, lbl_exit_stub, false, 0u,
                              start_pc + scan.n_insns * 4u);
         } else if (br_kind == BR_STATIC_UNCOND) {
             emit_static_link(&e, sys, start_pc, scan.ram_pages, scan.ends_unlinked,
-                             lbl_entry_fast, lbl_exit_stub, idle_loop, br_target_t);
+                             lbl_entry_fast, lbl_exit_stub, idle_loop,
+                             scan.idle_loop_cycles, br_target_t);
         } else if (br_kind == BR_STATIC_COND) {
             u16 lbl_taken = arm_label_create(&e);
             emit_ldr_imm(&e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 4);
@@ -1875,11 +1908,12 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
             emit_b_label(&e, ARM_CC_NE, lbl_taken);
 
             emit_static_link(&e, sys, start_pc, scan.ram_pages, scan.ends_unlinked,
-                             lbl_entry_fast, lbl_exit_stub, false, br_target_f);
+                             lbl_entry_fast, lbl_exit_stub, false, 0u, br_target_f);
 
             arm_label_bind(&e, lbl_taken);
             emit_static_link(&e, sys, start_pc, scan.ram_pages, scan.ends_unlinked,
-                             lbl_entry_fast, lbl_exit_stub, idle_loop, br_target_t);
+                             lbl_entry_fast, lbl_exit_stub, idle_loop,
+                             scan.idle_loop_cycles, br_target_t);
         } else {
             /* BR_INDIRECT_REG (`JR` / `JALR`) */
             emit_ldr_imm(&e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 0);

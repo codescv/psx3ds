@@ -106,6 +106,7 @@ void gpu_state(PsxSystem *sys, StateIO *st);
 void gpu_shutdown(PsxSystem *sys);
 
 void gpu_gp0_write(PsxSystem *sys, u32 word);
+void gpu_dma_write_words_untimed(PsxSystem *sys, const u32 *src, u32 n);
 void gpu_dma_write_words(PsxSystem *sys, const u32 *src, u32 n);
 u32  gpu_dma_read_words(PsxSystem *sys, u32 *dst, u32 n);
 void gpu_gp1_write(PsxSystem *sys, u32 word);

@@ -38,7 +38,7 @@ void psx_config_defaults(PsxConfig *cfg, bool is_n3ds) {
     cfg->isc_swap_table = false;
 
     cfg->strict_ram_size = false;
-    cfg->gpu_timing = true;
+    cfg->gpu_timing = false;
     cfg->spu_async = (PSX3DS_PLATFORM_3DS != 0);
     cfg->spu_reverb = true;
 #if defined(PSX3DS_FORCE_SMALL_MEM)
@@ -60,7 +60,7 @@ void psx_config_defaults(PsxConfig *cfg, bool is_n3ds) {
         cfg->jit_code_bytes = 16u * 1024u * 1024u;
         cfg->jit_max_blocks = 65536u;
     }
-    cfg->dma_ll_max_nodes_per_tick = 64u;
+    cfg->dma_ll_max_nodes_per_tick = 256u;
     cfg->dma_cycles_per_word = 1u;
 }
 
@@ -471,7 +471,8 @@ void psx_run_frame(PsxSystem *sys) {
     if (!sys) {
         return;
     }
-    u64 t_frame_start = plat_time_us();
+    u64 t_frame_start = plat_ticks();
+    u64 t_cur = t_frame_start;
     psx_stats_frame_begin(&sys->stats);
     sys->frame_done = false;
 
@@ -481,19 +482,19 @@ void psx_run_frame(PsxSystem *sys) {
     u64 start_sched_total = sys->sched.total;
     u64 start_cpu_total = sys->cpu.total_cycles;
     u32 zero_progress_iters = 0u;
-    u32 us_events_acc = 0u;
-    u32 us_cpu_acc = 0u;
+    u64 ticks_events = 0ULL;
+    u64 ticks_cpu = 0ULL;
 
     const u64 max_cycles_guard = (u64)PSX_CYCLES_PER_FRAME_PAL * 2ULL;
 
     for (;;) {
-        u64 t0 = plat_time_us();
         u64 prev_sched = sys->sched.total;
         u64 prev_cpu = sys->cpu.total_cycles;
 
         sched_run(sys);
-        u64 t1 = plat_time_us();
-        us_events_acc += (u32)(t1 - t0);
+        u64 t_after_ev = plat_ticks();
+        ticks_events += (t_after_ev - t_cur);
+        t_cur = t_after_ev;
 
         if (sys->frame_done || sys->quit || sys->bios.until_matched) {
             break;
@@ -511,8 +512,9 @@ void psx_run_frame(PsxSystem *sys) {
                 cpu_run_interp(sys);
                 break;
         }
-        u64 t2 = plat_time_us();
-        us_cpu_acc += (u32)(t2 - t1);
+        u64 t_after_cpu = plat_ticks();
+        ticks_cpu += (t_after_cpu - t_cur);
+        t_cur = t_after_cpu;
 
         if (sys->frame_done || sys->quit || sys->bios.until_matched) {
             break;
@@ -542,10 +544,10 @@ void psx_run_frame(PsxSystem *sys) {
     psx_drain_sync_spu_ring(sys);
     psx_cdboot_watchdog(sys);
 
-    u64 t_frame_end = plat_time_us();
-    sys->stats.us_events += us_events_acc;
-    sys->stats.us_cpu += us_cpu_acc;
-    sys->stats.us_frame = (u32)(t_frame_end - t_frame_start);
+    u64 t_frame_end = plat_ticks();
+    sys->stats.us_events += plat_ticks_to_us(ticks_events);
+    sys->stats.us_cpu += plat_ticks_to_us(ticks_cpu);
+    sys->stats.us_frame = plat_ticks_to_us(t_frame_end - t_frame_start);
     sys->stats.frames++;
 
     if (sys->sched.total > sys->stats.cycles_total) {
