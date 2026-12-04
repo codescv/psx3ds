@@ -2290,7 +2290,7 @@ static void decode_cached_op(u32 insn, u32 pc, u16 cyc_before, u16 flags, Cached
 /* Detect idle spin-loops & counted loops per ARCHITECTURE.md §5.10 */
 static void analyze_cached_loop(const PsxSystem *sys, JitBlock *b, CachedOp *ops,
                                 const u32 *raw, u32 n) {
-    if (!sys->cfg.jit_idle_skip || n < 2u || n > 8u) {
+    if (!sys->cfg.jit_idle_skip || n < 2u || n > 14u) {
         return;
     }
     CachedOp *br = &ops[n - 2u];
@@ -2316,52 +2316,17 @@ static void analyze_cached_loop(const PsxSystem *sys, JitBlock *b, CachedOp *ops
         return;
     }
 
-    /* Idle wait loop: no stores/GTE/COP0-writes/SYSCALL/DIV/MULT/links, <=1 load from static reg */
+    /* Pure polling idle loop (<= 2 loads, all live-in registers loop-invariant) */
+    u32 live_in_mask = 0u;
     u32 written_mask = 0u;
     u32 load_count = 0u;
-    u32 load_base_reg = 0u;
 
     for (u32 i = 0u; i < n; ++i) {
-        u32 insn = raw[i];
-        u32 op = insn >> 26;
-        u32 fn = insn & 63u;
-        CachedOpcode cop = (CachedOpcode)ops[i].op;
-        switch (cop) {
-            case COP_NOP:
-            case COP_J: case COP_BEQ: case COP_BNE:
-            case COP_BLEZ: case COP_BGTZ: case COP_BLTZ: case COP_BGEZ:
-                break;
-            case COP_SLL: case COP_SRL: case COP_SRA:
-            case COP_SLLV: case COP_SRLV: case COP_SRAV:
-            case COP_ADDU: case COP_SUBU: case COP_AND:
-            case COP_OR: case COP_XOR: case COP_NOR:
-            case COP_SLT: case COP_SLTU:
-                if (ops[i].rd != 0u) written_mask |= (1u << ops[i].rd);
-                break;
-            case COP_ADDIU: case COP_SLTI: case COP_SLTIU:
-            case COP_ANDI: case COP_ORI: case COP_XORI: case COP_LUI:
-                if (ops[i].rt != 0u) written_mask |= (1u << ops[i].rt);
-                break;
-            case COP_LB: case COP_LH: case COP_LW: case COP_LBU: case COP_LHU:
-                load_count++;
-                load_base_reg = ops[i].rs;
-                if (ops[i].rt != 0u) written_mask |= (1u << ops[i].rt);
-                break;
-            default:
-                (void)op; (void)fn;
-                return;
+        if (!jit_poll_step_insn(raw[i], &live_in_mask, &written_mask, &load_count)) {
+            return;
         }
     }
-
-    if (load_count > 1u) {
-        return;
-    }
-    if (load_count == 1u && ((written_mask & (1u << load_base_reg)) != 0u)) {
-        /* Base address mutates across iterations (pointer walk, not polling) */
-        return;
-    }
-    /* A pure register-mutate loop without a load (e.g. addiu rX, rX, 1; bne) is only idle if written_mask == 0 */
-    if (load_count == 0u && written_mask != 0u) {
+    if ((live_in_mask & written_mask) != 0u) {
         return;
     }
 

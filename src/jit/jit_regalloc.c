@@ -564,7 +564,7 @@ static void scan_check_ds_load(const PsxSystem *sys, u32 start_pc, JitScanResult
 static void scan_detect_loops(const PsxSystem *sys, u32 start_pc, JitScanResult *out) {
     if (!sys->cfg.jit_idle_skip || !out->has_branch || out->ends_step_one ||
         out->ends_unlinked || (out->block_flags & JB_ENDS_LOAD_DS) != 0u ||
-        out->n_insns < 2u || out->n_insns > 8u) {
+        out->n_insns < 2u || out->n_insns > 14u) {
         return;
     }
 
@@ -604,83 +604,18 @@ static void scan_detect_loops(const PsxSystem *sys, u32 start_pc, JitScanResult 
         }
     }
 
-    /* 2. Tight polling idle loop (ARCHITECTURE.md §5.10) */
+    /* 2. Pure polling idle loop (<= 2 loads, all live-in registers loop-invariant) */
+    u32 live_in_mask = 0u;
     u32 written_mask = 0u;
     u32 load_count = 0u;
-    u32 load_base_reg = 0u;
 
     for (u32 i = 0u; i < out->n_insns; ++i) {
-        u32 insn = out->insns[i].raw;
-        u32 op = insn >> 26;
-        u32 rs = (insn >> 21) & 31u;
-        u32 rt = (insn >> 16) & 31u;
-        u32 rd = (insn >> 11) & 31u;
-        u32 fn = insn & 63u;
-
-        /* Reject stores, COP0/1/2/3, link branches, SYSCALL/BREAK, MULT/DIV, MTHI/MTLO */
-        if (op >= 0x28u || (op >= 0x10u && op <= 0x13u) || op == 0x03u) {
+        if (!jit_poll_step_insn(out->insns[i].raw, &live_in_mask, &written_mask, &load_count)) {
             return;
-        }
-        if (op == 0x01u && (rt & 0x1Eu) == 0x10u) {
-            return;
-        }
-        if (op == 0x00u && (fn == 0x08u || fn == 0x09u || fn == 0x0Cu || fn == 0x0Du ||
-                            (fn >= 0x10u && fn <= 0x1Bu) || fn == 0x20u || fn == 0x22u)) {
-            return;
-        }
-        if (op == 0x08u || op == 0x22u || op == 0x26u) {
-            return;
-        }
-
-        if (op >= 0x20u && op <= 0x25u) {
-            load_count++;
-            if (load_count > 1u) {
-                return;
-            }
-            load_base_reg = rs;
-            if (rt != 0u) {
-                written_mask |= (1u << rt);
-            }
-        } else if (op == 0x00u && insn != 0u) {
-            if ((fn >= 0x04u && fn <= 0x07u) || (fn >= 0x21u && fn <= 0x2Bu)) {
-                if (rs == rd && ((1u << rs) & ~written_mask) == 0u) {
-                    /* ok */
-                } else if (rs == rd) {
-                    /* Accumulating counter -> not pure polling loop */
-                    return;
-                }
-            }
-            if (rd != 0u) {
-                written_mask |= (1u << rd);
-            }
-        } else if (op >= 0x09u && op <= 0x0Eu) {
-            if (rs == rt && ((written_mask & (1u << rt)) == 0u)) {
-                /* Accumulating counter (e.g. addiu rX, rX, 1) -> not static polling */
-                return;
-            }
-            if (rt != 0u) {
-                written_mask |= (1u << rt);
-            }
-        } else if (op == 0x0Fu) {
-            if (rt != 0u) {
-                written_mask |= (1u << rt);
-            }
         }
     }
-
-    if (load_count == 1u && (written_mask & (1u << load_base_reg)) != 0u) {
-        /* Unless load_base_reg was established via LUI (+ ORI) constant inside the loop */
-        const JitDecodedInsn *ld_dec = NULL;
-        for (u32 i = 0u; i < out->n_insns; ++i) {
-            u32 op = out->insns[i].raw >> 26;
-            if (op >= 0x20u && op <= 0x25u) {
-                ld_dec = &out->insns[i];
-                break;
-            }
-        }
-        if (!ld_dec || !ld_dec->known_rs) {
-            return;
-        }
+    if ((live_in_mask & written_mask) != 0u) {
+        return;
     }
 
     out->block_flags |= JB_IDLE_LOOP;

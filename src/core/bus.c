@@ -315,7 +315,11 @@ static inline void bus_record_slow_read(PsxBus *b, u32 a, u32 pc) {
     u32 key;
     if ((a & 0x1FFF0000u) == 0x1F800000u) {
         if ((a & 0x0000F000u) == 0x00001000u) {
-            key = a;
+            if ((a & 0x1FFFFE00u) == 0x1F801C00u && (a & 0x1FFu) < 0x180u) {
+                key = a & 0xFFFFFC00u; /* Collapse 24 SPU voice registers into 1 slot */
+            } else {
+                key = a;
+            }
         } else {
             key = a & 0xFFFFF000u;
         }
@@ -323,7 +327,7 @@ static inline void bus_record_slow_read(PsxBus *b, u32 a, u32 pc) {
         key = a & 0xFFF00000u;
     }
     u32 h = ((key >> 2) ^ (key >> 12) ^ (key >> 20)) & (PSX_SRD_PROF_SLOTS - 1u);
-    for (u32 p = 0u; p < 4u; p++) {
+    for (u32 p = 0u; p < 16u; p++) {
         PsxSrdEntry *e = &b->srd_prof[(h + p) & (PSX_SRD_PROF_SLOTS - 1u)];
         if (e->count == 0u) {
             e->key = key;
@@ -503,6 +507,10 @@ static u32 bus_read_slow_common(PsxCpu *c, u32 a, u32 width) {
     }
 
     u32 ph = a & 0x1FFFFFFFu;
+    if (PSX_LIKELY(ph >= PSX_MMIO_PHYS && ph < (PSX_MMIO_PHYS + PSX_MMIO_SIZE))) {
+        return mmio_dispatch_read(sys, ph, width);
+    }
+
     if (ph < PSX_RAM_MIRROR_END) {
         if (ph >= bus_ram_window_bytes(b)) {
             bus_fault(c, PSX_EXC_DBE, a);
@@ -523,10 +531,6 @@ static u32 bus_read_slow_common(PsxCpu *c, u32 a, u32 width) {
         if (width == 4u) return load_le32(p);
         if (width == 2u) return load_le16(p);
         return p[0];
-    }
-
-    if (ph >= PSX_MMIO_PHYS && ph < (PSX_MMIO_PHYS + PSX_MMIO_SIZE)) {
-        return mmio_dispatch_read(sys, ph, width);
     }
 
     if (ph >= PSX_EXP2_PHYS && ph < (PSX_EXP2_PHYS + PSX_EXP2_SIZE)) {
@@ -667,27 +671,27 @@ static void bus_write_slow_common(PsxCpu *c, u32 a, u32 v, u32 width) {
     bus_fault(c, PSX_EXC_DBE, a);
 }
 
-PSX_COLD u32 psx_bus_read32_slow(PsxCpu *c, u32 a) {
+u32 psx_bus_read32_slow(PsxCpu *c, u32 a) {
     return bus_read_slow_common(c, a, 4u);
 }
 
-PSX_COLD u16 psx_bus_read16_slow(PsxCpu *c, u32 a) {
+u16 psx_bus_read16_slow(PsxCpu *c, u32 a) {
     return (u16)bus_read_slow_common(c, a, 2u);
 }
 
-PSX_COLD u8 psx_bus_read8_slow(PsxCpu *c, u32 a) {
+u8 psx_bus_read8_slow(PsxCpu *c, u32 a) {
     return (u8)bus_read_slow_common(c, a, 1u);
 }
 
-PSX_COLD void psx_bus_write32_slow(PsxCpu *c, u32 a, u32 v) {
+void psx_bus_write32_slow(PsxCpu *c, u32 a, u32 v) {
     bus_write_slow_common(c, a, v, 4u);
 }
 
-PSX_COLD void psx_bus_write16_slow(PsxCpu *c, u32 a, u32 v) {
+void psx_bus_write16_slow(PsxCpu *c, u32 a, u32 v) {
     bus_write_slow_common(c, a, v, 2u);
 }
 
-PSX_COLD void psx_bus_write8_slow(PsxCpu *c, u32 a, u32 v) {
+void psx_bus_write8_slow(PsxCpu *c, u32 a, u32 v) {
     bus_write_slow_common(c, a, v, 1u);
 }
 

@@ -158,4 +158,89 @@ static inline void jit_mips_divu(u32 num, u32 den, u32 *out_lo, u32 *out_hi) {
     }
 }
 
+static inline void jit_poll_read_reg(u32 reg, u32 *live_in_mask, u32 written_mask) {
+    if (reg != 0u && ((written_mask & (1u << reg)) == 0u)) {
+        *live_in_mask |= (1u << reg);
+    }
+}
+
+static inline void jit_poll_write_reg(u32 reg, u32 *written_mask) {
+    if (reg != 0u) {
+        *written_mask |= (1u << reg);
+    }
+}
+
+/*
+ * Per-instruction purity & invariant-input tracker for idle polling loop detection.
+ * Rejects side effects, overflow-trapping ops, >2 loads, and unknown opcodes.
+ */
+static inline bool jit_poll_step_insn(u32 insn, u32 *live_in_mask,
+                                      u32 *written_mask, u32 *load_count) {
+    if (insn == 0u) {
+        return true;
+    }
+    u32 op = insn >> 26;
+    u32 rs = (insn >> 21) & 31u;
+    u32 rt = (insn >> 16) & 31u;
+    u32 rd = (insn >> 11) & 31u;
+    u32 fn = insn & 63u;
+
+    if (op == 0x00u) {
+        switch (fn) {
+            case 0x00u: case 0x02u: case 0x03u: /* SLL / SRL / SRA */
+                jit_poll_read_reg(rt, live_in_mask, *written_mask);
+                jit_poll_write_reg(rd, written_mask);
+                return true;
+            case 0x04u: case 0x06u: case 0x07u: /* SLLV / SRLV / SRAV */
+            case 0x21u: case 0x23u:             /* ADDU / SUBU */
+            case 0x24u: case 0x25u: case 0x26u: case 0x27u: /* AND / OR / XOR / NOR */
+            case 0x2Au: case 0x2Bu:             /* SLT / SLTU */
+                jit_poll_read_reg(rs, live_in_mask, *written_mask);
+                jit_poll_read_reg(rt, live_in_mask, *written_mask);
+                jit_poll_write_reg(rd, written_mask);
+                return true;
+            default:
+                return false;
+        }
+    }
+    if (op == 0x01u) { /* BLTZ / BGEZ (reject link branches) */
+        if ((rt & 0x1Eu) == 0x10u) {
+            return false;
+        }
+        jit_poll_read_reg(rs, live_in_mask, *written_mask);
+        return true;
+    }
+    if (op == 0x02u) { /* J */
+        return true;
+    }
+    if (op == 0x04u || op == 0x05u) { /* BEQ / BNE */
+        jit_poll_read_reg(rs, live_in_mask, *written_mask);
+        jit_poll_read_reg(rt, live_in_mask, *written_mask);
+        return true;
+    }
+    if (op == 0x06u || op == 0x07u) { /* BLEZ / BGTZ */
+        jit_poll_read_reg(rs, live_in_mask, *written_mask);
+        return true;
+    }
+    if (op >= 0x09u && op <= 0x0Eu) { /* ADDIU / SLTI / SLTIU / ANDI / ORI / XORI */
+        jit_poll_read_reg(rs, live_in_mask, *written_mask);
+        jit_poll_write_reg(rt, written_mask);
+        return true;
+    }
+    if (op == 0x0Fu) { /* LUI */
+        jit_poll_write_reg(rt, written_mask);
+        return true;
+    }
+    if (op >= 0x20u && op <= 0x25u && op != 0x22u) { /* LB / LH / LW / LBU / LHU */
+        (*load_count)++;
+        if (*load_count > 2u) {
+            return false;
+        }
+        jit_poll_read_reg(rs, live_in_mask, *written_mask);
+        jit_poll_write_reg(rt, written_mask);
+        return true;
+    }
+    return false;
+}
+
 #endif /* PSX3DS_JIT_INTERNAL_H */

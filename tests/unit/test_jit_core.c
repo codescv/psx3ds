@@ -1190,6 +1190,65 @@ static int test_idle_and_counted_loops(void) {
                "counted_loop 3-engine agreement");
     CHECK_TRUE(g_sys[2].cpu.gpr[R_T0] == 0u && g_sys[2].stats.idle_skips > 0u,
                "counted_loop folded to 0 with idle_skips telemetry");
+
+    /* 3. Dual-load MMIO polling loop (e.g. I_STAT & I_MASK, 9-insn self-loop) */
+    const u32 poll2_wait0[] = {
+        M_LUI(R_GP, 0x1F80u),
+        /* poll2_loop: (+4) */
+        M_LW(R_T0, 0x1070, R_GP),
+        M_LW(R_T1, 0x1074, R_GP),
+        M_LUI(R_T2, 0x0000u),
+        M_ORI(R_T2, R_T2, 0x0001u),
+        M_NOP,
+        M_AND(R_T0, R_T0, R_T1),
+        M_AND(R_T0, R_T0, R_T2),
+        M_BEQ(R_T0, R_ZERO, -8),
+        M_NOP
+    };
+    for (int eng = 1; eng <= 2; ++eng) {
+        test_sys_prepare(&g_sys[eng], base);
+        write_code(&g_sys[eng], 0x10000u, poll2_wait0, 10u);
+        g_sys[eng].cpu.cycles_left = 50000;
+        g_sys[eng].cpu.slice_len = 50000;
+        if (eng == 1) {
+            cpu_cached_run(&g_sys[eng]);
+        } else {
+            jit_run(&g_sys[eng]);
+        }
+        CHECK_TRUE(g_sys[eng].stats.idle_skips > 0u && g_sys[eng].cpu.cycles_left <= 0,
+                   "dual-load MMIO poll loop triggered idle_skip");
+    }
+
+    /* 4. Pointer-chase linked-list loop MUST NOT be marked idle */
+    const u32 chase_prog[] = {
+        M_LUI(R_T0, 0x8001u),
+        M_ORI(R_T0, R_T0, 0x1000u),
+        /* loop: (+8) */
+        M_LW(R_T0, 0, R_T0),
+        M_NOP,
+        M_BNE(R_T0, R_ZERO, -3),
+        M_NOP,
+        /* halt: */
+        M_BEQ(R_ZERO, R_ZERO, -1),
+        M_NOP
+    };
+    for (int eng = 1; eng <= 2; ++eng) {
+        test_sys_prepare(&g_sys[eng], base);
+        write_code(&g_sys[eng], 0x10000u, chase_prog, 8u);
+        for (u32 k = 0u; k < 63u; ++k) {
+            write_ram32(&g_sys[eng], 0x11000u + k * 4u, 0x80011000u + (k + 1u) * 4u);
+        }
+        write_ram32(&g_sys[eng], 0x11000u + 63u * 4u, 0u);
+        g_sys[eng].cpu.cycles_left = 150;
+        g_sys[eng].cpu.slice_len = 150;
+        if (eng == 1) {
+            cpu_cached_run(&g_sys[eng]);
+        } else {
+            jit_run(&g_sys[eng]);
+        }
+        CHECK_TRUE(g_sys[eng].stats.idle_skips == 0u && g_sys[eng].cpu.gpr[R_T0] != 0u,
+                   "pointer-chase loop did NOT trigger idle_skip");
+    }
     return 0;
 }
 

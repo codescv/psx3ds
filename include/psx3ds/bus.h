@@ -10,7 +10,7 @@
 #define PSX_FM_BYTES      ((size_t)PSX_FM_ENTRIES * sizeof(uintptr_t))
 #define PSX_RAM_PAGES     512u
 #define PSX_MMIO_SLOTS      256u /* 4 KiB 0x1F801xxx / 16-byte slots */
-#define PSX_SRD_PROF_SLOTS  32u
+#define PSX_SRD_PROF_SLOTS  64u
 
 typedef enum PsxCodePageMode {
     PSX_PAGE_TRAP   = 0,

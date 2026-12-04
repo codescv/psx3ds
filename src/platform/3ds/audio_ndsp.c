@@ -5,97 +5,80 @@
 #include "plat_3ds_internal.h"
 
 /*
- * Nintendo 3DS NDSP 8-Buffer 44.1 kHz Stereo PCM16 Audio Backend (v0.2.8)
+ * Nintendo 3DS NDSP Single Looping Circular DMA Ring + Smooth Dynamic Rate Control
  *
- *  Core 1 (spu_core1_worker) -> ctr_audio_render_core1():
- *      renders ONLY Core-0-queued emulated time (spu_render_queued_async) into the PsxSpu
- *      out_ring. It never touches g_linear_pcm, g_wbufs, DSP_FlushDataCache or ndsp*.
+ *  Hardware / libctru design:
+ *   - Instead of submitting 8 discrete one-shot ndspWaveBufs (where ndspiReadChnState
+ *     can mass-retire queued buffers when its DSP cursor advances or seq == 0, causing
+ *     continuous 50 ms stop/re-prime audio holes), we submit ONE looping ndspWaveBuf over
+ *     a 16,384-frame (64 KiB, ~371 ms) circular PCM16 DMA buffer in LINEAR RAM and stream
+ *     continuously ahead of ndspChnGetSamplePos(CTR_NDSP_CH).
+ *   - Dynamic Rate Control (DRC) smoothly scales the TeakLite hardware resampler around
+ *     44,228 Hz (NTSC) / 44,312 Hz (PAL) based on ring lead, down to 0.62x during heavy
+ *     3D FPS dips (e.g. 42-48 fps in Winning Eleven 4) so audio flows continuously
+ *     without underruns or re-arm clicks.
+ *   - A 4,096-frame (93 ms) pre-flushed zero guard (preceded by a 32-frame linear fade
+ *     tail) is always maintained ahead of g_write_pos so even an OS/loading stall fades
+ *     cleanly to silence instead of looping stale audio.
  *
- *  Core 0 (main loop, pacer_wait slices, autorun) -> ctr_audio_step_core1() (alias
- *  ctr_audio_pump_core0()):
- *      pops PCM into the linear wavebufs, cleans Core 0's L1/L2 D-cache with
- *      svcFlushProcessDataCache (Kernel11, no dspHandle IPC racing ndspThreadMain) plus
- *      GSPGPU_FlushDataCache, and submits ndspChnWaveBufAdd — all on Core 0.
- *
- *  libctru stop-race fix: whenever NDSP drained (or stalled) the channel is re-armed with
- *  ndspChnWaveBufClear() BEFORE new wavebufs are queued. Without it ndspiReadChnState can
- *  retire the last wavebuf while leaving chn->playing = 1, and ndspiUpdateChn then queues
- *  new buffers without restarting the stopped DSP channel (silence forever on hardware).
- *
- *  Sync SPU: Core 0 forwards out_ring via plat_audio_push() into a lock-free SPSC staging
- *  ring that Core 0 itself drains here.
- *  Degrades cleanly to silent audio if sdmc:/3ds/dspfirm.cdc is missing.
- *
- *  v0.2.8 smooth-audio pump:
- *   - never splices silence into a wavebuf while NDSP is still playing (v0.2.7 padded
- *     ~700 frames of fade-to-zero whenever only 1 wavebuf remained: ~8 holes/s);
- *   - synchronously drains Core-0-queued SPU commands before checking availability, so a
- *     Core 1 render-lock hold can no longer leave part of a frame unrendered;
- *   - 8 x 735-frame ring, 3-wavebuf (50 ms) prime, re-prime only on a genuine underrun;
- *   - the NDSP hardware resampler rate tracks the paced PS1 sample rate (60.00 Hz pacer x
- *     737.13 frames = 44,228 Hz NTSC; 50.00 Hz x 886.23 = 44,312 Hz PAL) and is nudged
- *     +-0.3% to keep ~3 wavebufs queued, instead of step-resampling or underrunning.
+ *  Thread ownership:
+ *   - Core 1/2 (spu_core1_worker) -> ctr_audio_render_core1(): renders queued SPU work into
+ *     sys->spu.out_ring. Never touches g_linear_pcm, g_loop_wb, DSP cache, or ndsp*.
+ *   - Core 0 (main loop / pacer slices) -> ctr_audio_step_core1(): drains out_ring /
+ *     g_push_ring directly into g_linear_pcm, cleans D-cache, and steers DRC.
  */
 
-#define CTR_NDSP_CH             0
-#define CTR_NDSP_BUF_COUNT      8u /* 8 x 16.67 ms = 133.3 ms NDSP ring */
-#define CTR_NDSP_BUF_FRAMES     735u /* 44100 / 60 = 735 stereo frames (16.67 ms) */
-#define CTR_NDSP_PRIME_FRAMES   (CTR_NDSP_BUF_FRAMES * 3u) /* 50.0 ms before (re)start */
+#define CTR_NDSP_CH              0
+#define CTR_NDSP_DMA_FRAMES      16384u /* 64 KiB stereo PCM16 (power-of-two, ~371 ms) */
+#define CTR_NDSP_DMA_MASK        (CTR_NDSP_DMA_FRAMES - 1u)
+#define CTR_NDSP_BUF_FRAMES      735u   /* 44100 / 60 = 735 stereo frames (16.67 ms) */
+#define CTR_NDSP_PRIME_FRAMES    2940u  /* 66.7 ms initial prime before stream start */
+#define CTR_NDSP_LOW_FLOOR       1470u  /* 33.3 ms: full MIN_FACTOR rate stretch floor */
+#define CTR_NDSP_LOW_LEAD        3675u  /* 83.3 ms: begin smooth downward rate stretch */
+#define CTR_NDSP_TARGET_LEAD     4040u  /* 91.6 ms steady-state DMA ring lead */
+#define CTR_NDSP_HIGH_LEAD       4410u  /* 100.0 ms: begin gentle upward catch-up */
+#define CTR_NDSP_MAX_LEAD        5880u  /* 133.3 ms: max write lead ahead of DSP cursor */
+#define CTR_NDSP_RECOVER_LEAD    1102u  /* 25.0 ms lead when recovering from hard freeze */
+#define CTR_NDSP_DSP_SAFE_MARGIN 256u   /* 5.8 ms cursor margin never overwritten on recovery */
+#define CTR_NDSP_GUARD_FRAMES    4096u  /* 92.9 ms zeroed + flushed silence guard ahead */
+#define CTR_NDSP_FADE_FRAMES     32u    /* 0.7 ms linear fade-out/in ramp */
 
-/*
- * NDSP resampler rates (Hz). The host pacer runs NTSC frames (566,124 cycles = 737.13
- * SPU frames) at 60.00 Hz and PAL frames (680,628 cycles = 886.23 SPU frames) at 50.00 Hz.
- */
-#define CTR_NDSP_RATE_NTSC      44228.0f
-#define CTR_NDSP_RATE_NTSC_FAST 44360.0f
-#define CTR_NDSP_RATE_NTSC_SLOW 44100.0f
-#define CTR_NDSP_RATE_PAL       44312.0f
-#define CTR_NDSP_RATE_PAL_FAST  44440.0f
-#define CTR_NDSP_RATE_PAL_SLOW  44180.0f
-/* Rate-steering hysteresis on total queued frames (NDSP wavebufs + SPU rings) */
-#define CTR_NDSP_FAST_ENTER     (CTR_NDSP_BUF_FRAMES * 5u)        /* > 83.3 ms: speed up  */
-#define CTR_NDSP_FAST_EXIT      (CTR_NDSP_BUF_FRAMES * 4u)        /* <= 66.7 ms: back     */
-#define CTR_NDSP_SLOW_ENTER     ((CTR_NDSP_BUF_FRAMES * 3u) / 2u) /* < 25.0 ms: slow down */
-#define CTR_NDSP_SLOW_EXIT      ((CTR_NDSP_BUF_FRAMES * 5u) / 2u) /* >= 41.7 ms: back     */
-#define CTR_NDSP_RING_FRAMES    8192u
-#define CTR_NDSP_RING_MASK      (CTR_NDSP_RING_FRAMES - 1u)
+/* Base NDSP rates matched to the host 60.00 Hz NTSC / 50.00 Hz PAL pacer */
+#define CTR_NDSP_RATE_NTSC       44228.0f
+#define CTR_NDSP_RATE_PAL        44312.0f
+#define CTR_NDSP_MIN_FACTOR      0.62f  /* tracks smoothly down to ~37 fps */
+#define CTR_NDSP_MAX_FACTOR      1.02f  /* +2% gentle catch-up */
+#define CTR_NDSP_DRC_INTERVAL_US 12000ULL
+#define CTR_NDSP_RING_FRAMES     8192u
+#define CTR_NDSP_RING_MASK       (CTR_NDSP_RING_FRAMES - 1u)
 
-/* NDSP stall watchdog: well past the whole 133.3 ms ring without wavebuf progress */
-#define CTR_NDSP_STALL_US       250000ULL
-#define CTR_NDSP_STOPPED_US     35000ULL
-
-/* Async rendering: keep ~4 NDSP buffers (~67 ms) of rendered audio queued */
-#define CTR_SPU_TARGET_FRAMES   (CTR_NDSP_BUF_FRAMES * 4u)
-#define CTR_SPU_CHUNK_FRAMES    64u    /* frames rendered per render-lock hold */
-#define CTR_SPU_MAX_CHUNKS      48u    /* bound per render step (~3072 frames) */
-#define CTR_SPU_PRESSURE_CMDS   256u   /* render past the target if Core 0 queue backs up */
-
-/*
- * Overflow safety net only (v0.2.8: rate matching is done by the NDSP resampler): above
- * the high-water mark each wavebuf is filled from 735 + 4..8 frames (linear resample,
- * <= 1.1% for one buffer) so latency stays bounded instead of creeping into cmd_ring.
- */
-#define CTR_SPU_HIGH_WATER      (CTR_NDSP_BUF_FRAMES * 6u) /* 100.0 ms */
-#define CTR_SPU_DRIFT_MAX       8u
+/* Async SPU worker watermarks */
+#define CTR_SPU_TARGET_FRAMES    (CTR_NDSP_BUF_FRAMES * 4u)
+#define CTR_SPU_CHUNK_FRAMES     64u
+#define CTR_SPU_MAX_CHUNKS       48u
+#define CTR_SPU_PRESSURE_CMDS    128u   /* Core 0 helps if Core 2 falls behind */
 
 static bool        g_ndsp_ready = false;
 static PsxSystem  *g_bound_sys = NULL;
 static s16        *g_linear_pcm = NULL;
-static ndspWaveBuf g_wbufs[CTR_NDSP_BUF_COUNT];
+static ndspWaveBuf g_loop_wb;
+static u32         g_write_pos = 0u;
 static s16         g_last_l = 0;
 static s16         g_last_r = 0;
-static u32         g_wbuf_next = 0u; /* FIFO: next wavebuf to refill / resubmit */
-static bool        g_stream_active = false; /* game audio is (re)started in NDSP */
-static u64         g_last_wb_progress_us = 0ULL;
-static alignas(32) u32 g_render_lock = 0u; /* Core 1 render vs Core 0 fallback (trylock) */
-static alignas(32) u32 g_pump_lock = 0u;   /* re-entrancy guard for the Core 0 pump */
+static bool        g_stream_active = false;
+static bool        g_underrun_latched = false;
+static bool        g_need_fade_in = true;
+static float       g_ndsp_rate = CTR_NDSP_RATE_NTSC;
+static float       g_applied_rate = CTR_NDSP_RATE_NTSC;
+static int         g_rate_mode = 0;
+static u64         g_last_rate_us = 0ULL;
+
+static alignas(32) u32 g_render_lock = 0u; /* Core 1/2 render vs Core 0 fallback */
+static alignas(32) u32 g_pump_lock = 0u;   /* Core 0 pump re-entrancy guard */
 static alignas(32) u32 g_worker_render_us = 0u;
 static alignas(32) u32 g_worker_chunks = 0u;
-static s16         g_stretch[(CTR_NDSP_BUF_FRAMES + CTR_SPU_DRIFT_MAX) * 2u];
-static float       g_ndsp_rate = CTR_NDSP_RATE_NTSC; /* last rate sent to ndspChnSetRate */
-static int         g_rate_mode = 0; /* -1 SLOW, 0 BASE, +1 FAST (hysteresis state) */
 
-/* Live diagnostics for the 2:HUD tab (written on Core 0, read on Core 0) */
+/* Live diagnostics / HUD / UDP telemetry */
 static u32  g_wb_submitted = 0u;
 static u32  g_wb_active = 0u;
 static u32  g_pcm_peak = 0u;
@@ -103,22 +86,98 @@ static bool g_logged_first_audio = false;
 static u32  g_und_log_count = 0u;
 
 /* Lock-free SPSC staging ring for sync plat_audio_push() */
-static s16              g_push_ring[CTR_NDSP_RING_FRAMES * 2u];
-static alignas(32) u32  g_push_w = 0u;
-static alignas(32) u32  g_push_r = 0u;
+static s16             g_push_ring[CTR_NDSP_RING_FRAMES * 2u];
+static alignas(32) u32 g_push_w = 0u;
+static alignas(32) u32 g_push_r = 0u;
+
+static inline float abs_f32(float x) {
+    return (x < 0.0f) ? -x : x;
+}
+
+static void flush_dma_segment(u32 frame_off, u32 frame_cnt) {
+    if (!g_linear_pcm || frame_cnt == 0u) {
+        return;
+    }
+    u32 byte_start = (frame_off * 4u) & ~31u;
+    u32 byte_end = ((frame_off + frame_cnt) * 4u + 31u) & ~31u;
+    u32 max_bytes = CTR_NDSP_DMA_FRAMES * 4u;
+    if (byte_end > max_bytes) {
+        byte_end = max_bytes;
+    }
+    if (byte_end <= byte_start) {
+        return;
+    }
+    u8 *ptr = (u8 *)g_linear_pcm + byte_start;
+    u32 len = byte_end - byte_start;
+    (void)svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)ptr, len);
+    GSPGPU_FlushDataCache(ptr, len);
+}
+
+static void flush_dma_range(u32 start_frame, u32 count_frames) {
+    if (!g_linear_pcm || count_frames == 0u) {
+        return;
+    }
+    if (count_frames >= CTR_NDSP_DMA_FRAMES) {
+        flush_dma_segment(0u, CTR_NDSP_DMA_FRAMES);
+        return;
+    }
+    u32 pos = start_frame & CTR_NDSP_DMA_MASK;
+    u32 seg1 = CTR_NDSP_DMA_FRAMES - pos;
+    if (seg1 >= count_frames) {
+        flush_dma_segment(pos, count_frames);
+    } else {
+        flush_dma_segment(pos, seg1);
+        flush_dma_segment(0u, count_frames - seg1);
+    }
+}
+
+static void zero_dma_range(u32 start_frame, u32 count_frames) {
+    if (!g_linear_pcm || count_frames == 0u) {
+        return;
+    }
+    if (count_frames >= CTR_NDSP_DMA_FRAMES) {
+        memset(g_linear_pcm, 0, CTR_NDSP_DMA_FRAMES * 4u);
+        flush_dma_segment(0u, CTR_NDSP_DMA_FRAMES);
+        return;
+    }
+    u32 pos = start_frame & CTR_NDSP_DMA_MASK;
+    u32 seg1 = CTR_NDSP_DMA_FRAMES - pos;
+    if (seg1 >= count_frames) {
+        memset(g_linear_pcm + (size_t)pos * 2u, 0, (size_t)count_frames * 4u);
+    } else {
+        memset(g_linear_pcm + (size_t)pos * 2u, 0, (size_t)seg1 * 4u);
+        memset(g_linear_pcm, 0, (size_t)(count_frames - seg1) * 4u);
+    }
+    flush_dma_range(pos, count_frames);
+}
+
+static void write_fade_tail(u32 pos_frame) {
+    if (!g_linear_pcm) {
+        return;
+    }
+    s32 l = g_last_l;
+    s32 r = g_last_r;
+    for (u32 i = 0u; i < CTR_NDSP_FADE_FRAMES; i++) {
+        u32 idx = (pos_frame + i) & CTR_NDSP_DMA_MASK;
+        s32 weight = (s32)(CTR_NDSP_FADE_FRAMES - 1u - i);
+        g_linear_pcm[idx * 2u + 0u] = (s16)((l * weight) / (s32)CTR_NDSP_FADE_FRAMES);
+        g_linear_pcm[idx * 2u + 1u] = (s16)((r * weight) / (s32)CTR_NDSP_FADE_FRAMES);
+    }
+}
 
 /*
- * (Re)arm NDSP channel 0 from scratch: detach every wavebuf from libctru's queue (bumps
- * chn->sync_count, clears chn->playing), re-apply the output/channel configuration and
- * mark all of our wavebufs FREE. Core 0 only.
+ * Reset NDSP channel 0 and prepare the single looping circular DMA wavebuf (not yet queued
+ * until initial prime frames arrive). Core 0 only.
  */
 static void configure_ndsp_channel_locked(void) {
+    ndspChnReset(CTR_NDSP_CH);
     ndspChnWaveBufClear(CTR_NDSP_CH);
     ndspSetOutputMode(NDSP_OUTPUT_STEREO);
     ndspSetClippingMode(NDSP_CLIP_SOFT);
     ndspSetMasterVol(1.0f);
     ndspChnSetInterp(CTR_NDSP_CH, NDSP_INTERP_LINEAR);
     g_ndsp_rate = CTR_NDSP_RATE_NTSC;
+    g_applied_rate = CTR_NDSP_RATE_NTSC;
     g_rate_mode = 0;
     ndspChnSetRate(CTR_NDSP_CH, g_ndsp_rate);
     ndspChnSetFormat(CTR_NDSP_CH, NDSP_FORMAT_STEREO_PCM16);
@@ -128,25 +187,29 @@ static void configure_ndsp_channel_locked(void) {
     mix[1] = 1.0f; /* Front Right */
     ndspChnSetMix(CTR_NDSP_CH, mix);
     ndspChnSetPaused(CTR_NDSP_CH, false);
-    for (u32 i = 0u; i < CTR_NDSP_BUF_COUNT; i++) {
-        s16 *buf_ptr = g_linear_pcm + (size_t)i * CTR_NDSP_BUF_FRAMES * 2u;
-        memset(&g_wbufs[i], 0, sizeof(g_wbufs[i]));
-        g_wbufs[i].data_vaddr = buf_ptr;
-        g_wbufs[i].nsamples = CTR_NDSP_BUF_FRAMES;
-        g_wbufs[i].status = NDSP_WBUF_FREE;
+
+    if (g_linear_pcm) {
+        zero_dma_range(0u, CTR_NDSP_DMA_FRAMES);
     }
-    g_wbuf_next = 0u;
+    memset(&g_loop_wb, 0, sizeof(g_loop_wb));
+    g_loop_wb.data_vaddr = g_linear_pcm;
+    g_loop_wb.nsamples = CTR_NDSP_DMA_FRAMES;
+    g_loop_wb.looping = true;
+    g_loop_wb.status = NDSP_WBUF_FREE;
+
+    g_write_pos = 0u;
+    g_last_l = 0;
+    g_last_r = 0;
     g_stream_active = false;
+    g_underrun_latched = false;
+    g_need_fade_in = true;
+    g_last_rate_us = 0ULL;
 }
 
 bool ctr_audio_init(PsxSystem *sys) {
     g_bound_sys = sys;
     g_push_w = 0u;
     g_push_r = 0u;
-    g_last_l = 0;
-    g_last_r = 0;
-    g_wbuf_next = 0u;
-    g_stream_active = false;
 
     if (g_ndsp_ready) {
         return true;
@@ -159,48 +222,40 @@ bool ctr_audio_init(PsxSystem *sys) {
         return false;
     }
 
-    u32 total_bytes = CTR_NDSP_BUF_FRAMES * 4u * CTR_NDSP_BUF_COUNT;
+    u32 total_bytes = CTR_NDSP_DMA_FRAMES * 4u;
     g_linear_pcm = (s16 *)linearMemAlign(total_bytes, 0x80u);
     if (!g_linear_pcm) {
         ndspExit();
         g_ndsp_ready = false;
         return false;
     }
-    memset(g_linear_pcm, 0, total_bytes);
-    (void)svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)g_linear_pcm, total_bytes);
 
-    ndspChnReset(CTR_NDSP_CH);
-    /*
-     * v0.2.7: configure only — do NOT queue silence wavebufs in the ROM menu. They would
-     * drain within 67 ms and leave libctru's channel in the stopped-but-"playing" state
-     * that swallowed every later ndspChnWaveBufAdd on real hardware.
-     */
     configure_ndsp_channel_locked();
-
     g_ndsp_ready = true;
-    plat_log("[audio_ndsp] initialized %uHz stereo PCM16 (%ux%u frames)\n",
-             (unsigned)CTR_NDSP_RATE_NTSC, (unsigned)CTR_NDSP_BUF_COUNT,
-             (unsigned)CTR_NDSP_BUF_FRAMES);
+    plat_log("[audio_ndsp] initialized %uHz stereo PCM16 (loop DMA %u frames)\n",
+             (unsigned)CTR_NDSP_RATE_NTSC, (unsigned)CTR_NDSP_DMA_FRAMES);
     return true;
 }
 
-/* Called on Core 0 with the Core 1 worker stopped (boot / reset / autorun start) */
+/* Called on Core 0 with the Core 1/2 workers stopped (boot / reset / autorun start) */
 void ctr_audio_bind_system(PsxSystem *sys) {
     __atomic_store_n(&g_push_w, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_push_r, 0u, __ATOMIC_RELAXED);
-    g_last_l = 0;
-    g_last_r = 0;
     if (g_ndsp_ready) {
         configure_ndsp_channel_locked();
+    } else {
+        g_write_pos = 0u;
+        g_last_l = 0;
+        g_last_r = 0;
+        g_stream_active = false;
+        g_underrun_latched = false;
+        g_need_fade_in = true;
     }
-    g_wbuf_next = 0u;
-    g_stream_active = false;
     g_wb_submitted = 0u;
     g_wb_active = 0u;
     g_pcm_peak = 0u;
     g_logged_first_audio = false;
     g_und_log_count = 0u;
-    g_last_wb_progress_us = 0ULL;
     __atomic_store_n(&g_worker_render_us, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_worker_chunks, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_bound_sys, sys, __ATOMIC_RELEASE);
@@ -213,7 +268,8 @@ static u32 spu_out_queued(const PsxSystem *sys) {
     }
     u32 sw = __atomic_load_n(&sys->spu.out_w, __ATOMIC_ACQUIRE);
     u32 sr = __atomic_load_n(&sys->spu.out_r, __ATOMIC_ACQUIRE);
-    return sw - sr;
+    u32 q = sw - sr;
+    return (q > sys->spu.out_cap) ? sys->spu.out_cap : q;
 }
 
 /* Frames pop_samples(sys, ...) can deliver right now (async out_ring + push ring) */
@@ -221,12 +277,7 @@ static u32 queued_frames_for(const PsxSystem *sys) {
     u32 w = __atomic_load_n(&g_push_w, __ATOMIC_ACQUIRE);
     u32 r = __atomic_load_n(&g_push_r, __ATOMIC_ACQUIRE);
     u32 n = w - r;
-    if (sys && sys->spu.async_mode && sys->spu.out_ring && sys->spu.out_cap > 0u) {
-        u32 sw = __atomic_load_n(&sys->spu.out_w, __ATOMIC_ACQUIRE);
-        u32 sr = __atomic_load_n(&sys->spu.out_r, __ATOMIC_ACQUIRE);
-        u32 q = sw - sr;
-        n += (q > sys->spu.out_cap) ? sys->spu.out_cap : q;
-    }
+    n += spu_out_queued(sys);
     return n;
 }
 
@@ -250,7 +301,6 @@ void ctr_audio_get_diag(u32 *out_wb_submitted, u32 *out_wb_active, u32 *out_pcm_
 static u32 pop_samples(PsxSystem *sys, s16 *dst, u32 want_frames) {
     u32 got = 0u;
 
-    /* 1. Async SPU only: drain the out_ring (sync mode forwards it via plat_audio_push) */
     if (sys && sys->spu.async_mode && sys->spu.out_ring && sys->spu.out_cap > 0u) {
         u32 sw = __atomic_load_n(&sys->spu.out_w, __ATOMIC_ACQUIRE);
         u32 sr = sys->spu.out_r;
@@ -267,7 +317,6 @@ static u32 pop_samples(PsxSystem *sys, s16 *dst, u32 want_frames) {
         __atomic_store_n(&sys->spu.out_r, sr, __ATOMIC_RELEASE);
     }
 
-    /* 2. Drain direct plat_audio_push() SPSC staging ring */
     u32 pw = __atomic_load_n(&g_push_w, __ATOMIC_ACQUIRE);
     u32 pr = g_push_r;
     while (got < want_frames && pr != pw) {
@@ -282,35 +331,99 @@ static u32 pop_samples(PsxSystem *sys, s16 *dst, u32 want_frames) {
     return got;
 }
 
-/* Linear-resample n_src stereo frames into exactly n_dst frames (n_src >= n_dst) */
-static u32 resample_into(s16 *dst, u32 n_dst, const s16 *src, u32 n_src) {
-    if (n_src <= n_dst) {
-        memcpy(dst, src, (size_t)n_src * 4u);
-        return n_src;
-    }
-    u32 step = (u32)((((u64)(n_src - 1u)) << 16) / (u64)(n_dst - 1u));
-    u32 pos  = 0u;
-    for (u32 i = 0u; i < n_dst; i++, pos += step) {
-        u32 j = pos >> 16;
-        s32 f = (s32)(pos & 0xFFFFu);
-        if (j >= n_src - 1u) {
-            dst[i * 2u + 0u] = src[(n_src - 1u) * 2u + 0u];
-            dst[i * 2u + 1u] = src[(n_src - 1u) * 2u + 1u];
-            continue;
+static u32 pop_samples_into_dma(PsxSystem *sys, u32 start_frame, u32 max_frames) {
+    u32 pos = start_frame & CTR_NDSP_DMA_MASK;
+    u32 total = 0u;
+    while (total < max_frames) {
+        u32 chunk = max_frames - total;
+        u32 till_end = CTR_NDSP_DMA_FRAMES - pos;
+        if (chunk > till_end) {
+            chunk = till_end;
         }
-        s32 l0 = src[j * 2u + 0u], l1 = src[j * 2u + 2u];
-        s32 r0 = src[j * 2u + 1u], r1 = src[j * 2u + 3u];
-        dst[i * 2u + 0u] = (s16)(l0 + (s32)(((s64)(l1 - l0) * f) >> 16));
-        dst[i * 2u + 1u] = (s16)(r0 + (s32)(((s64)(r1 - r0) * f) >> 16));
+        u32 got = pop_samples(sys, g_linear_pcm + (size_t)pos * 2u, chunk);
+        total += got;
+        pos = (pos + got) & CTR_NDSP_DMA_MASK;
+        if (got < chunk) {
+            break;
+        }
     }
-    return n_dst;
+    return total;
+}
+
+static void trim_out_ring_to(PsxSystem *sys, u32 keep_frames) {
+    if (!sys || !sys->spu.async_mode || !sys->spu.out_ring || sys->spu.out_cap == 0u) {
+        return;
+    }
+    u32 sw = __atomic_load_n(&sys->spu.out_w, __ATOMIC_ACQUIRE);
+    u32 sr = sys->spu.out_r;
+    u32 q = sw - sr;
+    if (q > sys->spu.out_cap) {
+        sr = sw - sys->spu.out_cap;
+        q = sys->spu.out_cap;
+    }
+    if (q > keep_frames) {
+        __atomic_store_n(&sys->spu.out_r, sw - keep_frames, __ATOMIC_RELEASE);
+    }
+}
+
+static void update_pcm_stats_and_fade_in(const PsxSystem *sys, u32 start_frame, u32 count,
+                                         bool fade_in) {
+    if (!g_linear_pcm || count == 0u) {
+        return;
+    }
+    if (fade_in) {
+        u32 n = (count < CTR_NDSP_FADE_FRAMES) ? count : CTR_NDSP_FADE_FRAMES;
+        for (u32 i = 0u; i < n; i++) {
+            u32 idx = (start_frame + i) & CTR_NDSP_DMA_MASK;
+            s32 num = (s32)(i + 1u);
+            s32 l = ((s32)g_linear_pcm[idx * 2u + 0u] * num) / (s32)CTR_NDSP_FADE_FRAMES;
+            s32 r = ((s32)g_linear_pcm[idx * 2u + 1u] * num) / (s32)CTR_NDSP_FADE_FRAMES;
+            g_linear_pcm[idx * 2u + 0u] = (s16)l;
+            g_linear_pcm[idx * 2u + 1u] = (s16)r;
+        }
+    }
+    u32 buf_peak = 0u;
+    for (u32 i = 0u; i < count; i++) {
+        u32 idx = (start_frame + i) & CTR_NDSP_DMA_MASK;
+        s32 l = g_linear_pcm[idx * 2u + 0u];
+        s32 r = g_linear_pcm[idx * 2u + 1u];
+        u32 al = (u32)(l < 0 ? -l : l);
+        u32 ar = (u32)(r < 0 ? -r : r);
+        if (al > buf_peak) {
+            buf_peak = al;
+        }
+        if (ar > buf_peak) {
+            buf_peak = ar;
+        }
+    }
+    u32 last_idx = (start_frame + count - 1u) & CTR_NDSP_DMA_MASK;
+    g_last_l = g_linear_pcm[last_idx * 2u + 0u];
+    g_last_r = g_linear_pcm[last_idx * 2u + 1u];
+    g_pcm_peak = (buf_peak >= g_pcm_peak) ? buf_peak : ((g_pcm_peak * 15u + buf_peak) >> 4);
+
+    if (!g_logged_first_audio && buf_peak > 16u) {
+        g_logged_first_audio = true;
+        plat_log("[audio_ndsp] audio active: sub=%u peak=%u spucnt=0x%04X\n",
+                 (unsigned)g_wb_submitted, (unsigned)buf_peak,
+                 sys ? (unsigned)sys->spu.spucnt : 0u);
+    }
+}
+
+static u32 dma_lead_frames(void) {
+    if (!g_ndsp_ready || !g_stream_active) {
+        return 0u;
+    }
+    u32 play_pos = ndspChnGetSamplePos(CTR_NDSP_CH) & CTR_NDSP_DMA_MASK;
+    u32 raw_ahead = (g_write_pos - play_pos) & CTR_NDSP_DMA_MASK;
+    if (raw_ahead > (CTR_NDSP_DMA_FRAMES / 2u)) {
+        return 0u;
+    }
+    return raw_ahead;
 }
 
 /*
- * Core 1 (spu_core1_worker, every 500 us) — and Core 0 as a fallback: render ONLY emulated
- * time Core 0 already queued (never free-run silence, e.g. while paused in the ROM
- * picker), in short lock holds, until ~4 NDSP buffers are queued — or keep going while
- * Core 0's command ring is backing up. Never touches NDSP, g_wbufs or the DSP cache.
+ * Core 1/2 (spu_core1_worker, every 500 us) — and Core 0 fallback: render ONLY emulated time
+ * Core 0 already queued into sys->spu.out_ring.
  */
 static void audio_render_core1_impl(PsxSystem *sys, bool count_worker) {
     if (!sys) {
@@ -320,10 +433,10 @@ static void audio_render_core1_impl(PsxSystem *sys, bool count_worker) {
         return;
     }
     if (count_worker && spu_cmd_backlog(sys) == 0u) {
-        return; /* skip timing overhead on idle 500 us wakeups */
+        return;
     }
     if (__atomic_exchange_n(&g_render_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
-        return; /* the other core is rendering right now */
+        return;
     }
     u64 t0 = count_worker ? plat_time_us() : 0ULL;
     u32 rendered_chunks = 0u;
@@ -337,7 +450,7 @@ static void audio_render_core1_impl(PsxSystem *sys, bool count_worker) {
         }
         if (spu_render_queued_async(sys, CTR_SPU_CHUNK_FRAMES) == 0u &&
             spu_cmd_backlog(sys) == backlog) {
-            break; /* Core 0 holds the SPU render lock: retry next step */
+            break;
         }
         rendered_chunks++;
     }
@@ -357,106 +470,79 @@ void ctr_audio_render_worker(PsxSystem *sys) {
     audio_render_core1_impl(sys, true);
 }
 
-static void reset_wavebufs_for_restart(void) {
-    ndspChnWaveBufClear(CTR_NDSP_CH);
-    for (u32 i = 0u; i < CTR_NDSP_BUF_COUNT; i++) {
-        g_wbufs[i].status = NDSP_WBUF_FREE;
-    }
-    g_wbuf_next = 0u;
-    ndspChnSetPaused(CTR_NDSP_CH, false);
-}
-
-/*
- * Frames queued in NDSP (submitted, not yet played) + frames ready in the SPU rings.
- * ndspChnGetSamplePos() is the play position inside the wavebuf currently playing.
- */
-static u32 total_queued_frames(const PsxSystem *sys, u32 active_wbufs) {
-    u32 q = active_wbufs * CTR_NDSP_BUF_FRAMES;
-    if (active_wbufs > 0u) {
-        u32 pos = ndspChnGetSamplePos(CTR_NDSP_CH);
-        q -= (pos < CTR_NDSP_BUF_FRAMES) ? pos : CTR_NDSP_BUF_FRAMES;
-    }
-    return q + queued_frames_for(sys);
-}
-
-/*
- * v0.2.8 rate matching: steer the TeakLite DSP resampler around the paced PS1 sample rate
- * so ~3 wavebufs stay queued (no pitch steps, no overruns, no underruns). FAST / SLOW are
- * entered and left with hysteresis so the rate does not flap between the pacer_wait
- * slices and psx_run_frame (each frame adds ~737 frames at once). Only issues
- * ndspChnSetRate when the target changes.
- */
-static void update_ndsp_rate(PsxSystem *sys, u32 queued) {
+static void update_ndsp_rate_drc(PsxSystem *sys, u32 raw_ahead, u32 total_q, u64 now_us) {
     if (!sys) {
         return;
     }
-    if (g_rate_mode > 0) {
-        if (queued <= CTR_NDSP_FAST_EXIT) {
-            g_rate_mode = 0;
-        }
-    } else if (g_rate_mode < 0) {
-        if (queued >= CTR_NDSP_SLOW_EXIT) {
-            g_rate_mode = 0;
-        }
+    if (g_last_rate_us != 0ULL && (now_us - g_last_rate_us) < CTR_NDSP_DRC_INTERVAL_US) {
+        return;
     }
-    if (g_rate_mode == 0) {
-        if (queued > CTR_NDSP_FAST_ENTER) {
-            g_rate_mode = 1;
-        } else if (queued < CTR_NDSP_SLOW_ENTER) {
-            g_rate_mode = -1;
-        }
-    }
-    bool  pal  = (sys->gpu.disp.pal != 0u); /* the same flag pacer_wait() paces by */
-    float rate = pal ? CTR_NDSP_RATE_PAL : CTR_NDSP_RATE_NTSC;
-    if (g_rate_mode > 0) {
-        rate = pal ? CTR_NDSP_RATE_PAL_FAST : CTR_NDSP_RATE_NTSC_FAST;
-    } else if (g_rate_mode < 0) {
-        rate = pal ? CTR_NDSP_RATE_PAL_SLOW : CTR_NDSP_RATE_NTSC_SLOW;
-    }
-    if (rate != g_ndsp_rate) {
-        g_ndsp_rate = rate;
-        ndspChnSetRate(CTR_NDSP_CH, rate);
-    }
-}
+    g_last_rate_us = now_us;
 
-static void log_ndsp_state(const char *tag, u32 seq_num, const PsxSystem *sys,
-                           u32 active_wbufs, u64 now_us) {
-    u32 dt_ms = (g_last_wb_progress_us != 0ULL && now_us >= g_last_wb_progress_us)
-                    ? (u32)((now_us - g_last_wb_progress_us) / 1000ULL)
-                    : 0u;
-    plat_log("[audio_ndsp] %s #%u st=%u%u%u%u%u%u%u%u nxt=%u act=%u play=%d seq=%u "
-             "pos=%u q=%u out=%u cmd=%u sub=%u dt=%ums rate=%.0f\n",
-             tag, (unsigned)seq_num,
-             (unsigned)g_wbufs[0].status, (unsigned)g_wbufs[1].status,
-             (unsigned)g_wbufs[2].status, (unsigned)g_wbufs[3].status,
-             (unsigned)g_wbufs[4].status, (unsigned)g_wbufs[5].status,
-             (unsigned)g_wbufs[6].status, (unsigned)g_wbufs[7].status,
-             (unsigned)g_wbuf_next, (unsigned)active_wbufs,
-             (int)ndspChnIsPlaying(CTR_NDSP_CH),
-             (unsigned)ndspChnGetWaveBufSeq(CTR_NDSP_CH),
-             (unsigned)ndspChnGetSamplePos(CTR_NDSP_CH),
-             (unsigned)queued_frames_for(sys),
-             (unsigned)spu_out_queued(sys),
-             (unsigned)(sys ? spu_cmd_backlog(sys) : 0u),
-             (unsigned)g_wb_submitted,
-             (unsigned)dt_ms,
-             (double)g_ndsp_rate);
+    bool pal = (sys->gpu.disp.pal != 0u);
+    float base = pal ? CTR_NDSP_RATE_PAL : CTR_NDSP_RATE_NTSC;
+    float factor = 1.0f;
+
+    if (raw_ahead < CTR_NDSP_LOW_LEAD) {
+        float t = (raw_ahead <= CTR_NDSP_LOW_FLOOR)
+                      ? 0.0f
+                      : (float)(raw_ahead - CTR_NDSP_LOW_FLOOR) /
+                            (float)(CTR_NDSP_LOW_LEAD - CTR_NDSP_LOW_FLOOR);
+        factor = CTR_NDSP_MIN_FACTOR + (1.0f - CTR_NDSP_MIN_FACTOR) * t;
+    } else if (total_q > CTR_NDSP_HIGH_LEAD) {
+        float excess = (float)(total_q - CTR_NDSP_HIGH_LEAD) / 3000.0f;
+        if (excess > 1.0f) {
+            excess = 1.0f;
+        }
+        factor = 1.0f + (CTR_NDSP_MAX_FACTOR - 1.0f) * excess;
+    } else {
+        float err = ((float)total_q - (float)CTR_NDSP_TARGET_LEAD) / (float)CTR_NDSP_TARGET_LEAD;
+        factor = 1.0f + 0.004f * err;
+    }
+
+    float target = base * factor;
+    g_ndsp_rate += (target - g_ndsp_rate) * 0.15f;
+
+    if (abs_f32(g_ndsp_rate - g_applied_rate) >= 12.0f) {
+        g_applied_rate = g_ndsp_rate;
+        ndspChnSetRate(CTR_NDSP_CH, g_applied_rate);
+    }
+
+    if (g_applied_rate < base - 20.0f) {
+        g_rate_mode = -1;
+    } else if (g_applied_rate > base + 20.0f) {
+        g_rate_mode = 1;
+    } else {
+        g_rate_mode = 0;
+    }
 }
 
 static void audio_pump_locked(PsxSystem *sys) {
+    u64 now_us = plat_time_us();
+
+    /* Recover cleanly if HOME menu / sleep stopped our looping wavebuf */
+    if (g_stream_active && g_loop_wb.status != NDSP_WBUF_PLAYING &&
+        g_loop_wb.status != NDSP_WBUF_QUEUED) {
+        plat_log("[audio_ndsp] REARM st=%u play=%d pos=%u w=%u\n",
+                 (unsigned)g_loop_wb.status, (int)ndspChnIsPlaying(CTR_NDSP_CH),
+                 (unsigned)ndspChnGetSamplePos(CTR_NDSP_CH), (unsigned)g_write_pos);
+        configure_ndsp_channel_locked();
+        if (sys) {
+            sys->stats.audio_rearms++;
+        }
+    }
+
+    u32 ahead_est = dma_lead_frames();
     if (sys && sys->spu.async_mode && !sys->spu.irq_enabled && spu_cmd_backlog(sys) > 0u) {
-        if (queued_frames_for(sys) < CTR_NDSP_PRIME_FRAMES) {
-            /*
-             * v0.2.8: render 100% of the audio Core 0 already emulated (blocking on the
-             * SPU lock if Core 1 is mid-chunk) before deciding whether a full wavebuf is
-             * available — a trylock miss used to leave part of the frame in cmd_ring.
-             */
+        bool need_sync = (!g_stream_active && queued_frames_for(sys) < CTR_NDSP_PRIME_FRAMES) ||
+                         (g_stream_active && ahead_est < (CTR_NDSP_BUF_FRAMES * 2u) &&
+                          queued_frames_for(sys) < CTR_NDSP_BUF_FRAMES);
+        if (need_sync) {
             u64 ts = plat_time_us();
             spu_drain_all_cmds_sync(sys);
             sys->stats.us_audio_sync += (u32)(plat_time_us() - ts);
             sys->stats.audio_sync_drains++;
         } else if (spu_cmd_backlog(sys) >= CTR_SPU_PRESSURE_CMDS) {
-            /* Core 0 fallback render in case Core 1 is throttled by the SysCore quota */
             u64 ts = plat_time_us();
             ctr_audio_render_core1(sys);
             sys->stats.us_audio_sync += (u32)(plat_time_us() - ts);
@@ -464,127 +550,113 @@ static void audio_pump_locked(PsxSystem *sys) {
         }
     }
 
-    u64 now_us = plat_time_us();
-    u32 active_wbufs = 0u;
-    for (u32 k = 0u; k < CTR_NDSP_BUF_COUNT; k++) {
-        if (g_wbufs[k].status == NDSP_WBUF_PLAYING || g_wbufs[k].status == NDSP_WBUF_QUEUED) {
-            active_wbufs++;
-        }
-    }
-
-    if (active_wbufs == 0u) {
-        /*
-         * Genuine hardware underrun: NDSP fully drained. Count ONE underrun per
-         * active->drained transition, then re-prime with 3 full buffers (50 ms) before
-         * restarting. The channel is re-armed with ndspChnWaveBufClear() first, so libctru
-         * restarts the DSP channel instead of appending to a stopped one.
-         */
-        if (g_stream_active) {
-            g_stream_active = false;
-            g_und_log_count++;
-            if (g_und_log_count <= 15u || (g_und_log_count % 25u) == 0u) {
-                log_ndsp_state("UND", g_und_log_count, sys, active_wbufs, now_us);
-            }
-            if (sys) {
-                __atomic_fetch_add(&sys->stats.spu_underruns, 1u, __ATOMIC_RELAXED);
-            }
-        }
-        if (queued_frames_for(sys) < CTR_NDSP_PRIME_FRAMES) {
+    /* 1. Startup / post-rearm prime */
+    if (!g_stream_active) {
+        u32 avail = queued_frames_for(sys);
+        if (avail < CTR_NDSP_PRIME_FRAMES) {
             g_wb_active = 0u;
             return;
         }
-        reset_wavebufs_for_restart();
-        if (sys) {
-            sys->stats.audio_rearms++;
+        u32 want = (avail > CTR_NDSP_MAX_LEAD) ? CTR_NDSP_MAX_LEAD : avail;
+        u32 got = pop_samples_into_dma(sys, 0u, want);
+        if (got == 0u) {
+            g_wb_active = 0u;
+            return;
         }
+        g_wb_submitted++;
+        update_pcm_stats_and_fade_in(sys, 0u, got, true);
+        write_fade_tail(got);
+        flush_dma_range(0u, got + CTR_NDSP_FADE_FRAMES);
+        /* [got + 32 .. CTR_NDSP_DMA_FRAMES) is already zeroed & flushed from configure */
+        g_write_pos = got & CTR_NDSP_DMA_MASK;
+
+        bool pal = (sys && sys->gpu.disp.pal != 0u);
+        g_ndsp_rate = pal ? CTR_NDSP_RATE_PAL : CTR_NDSP_RATE_NTSC;
+        g_applied_rate = g_ndsp_rate;
+        g_rate_mode = 0;
+        ndspChnSetRate(CTR_NDSP_CH, g_applied_rate);
+
+        g_loop_wb.status = NDSP_WBUF_FREE;
+        ndspChnWaveBufAdd(CTR_NDSP_CH, &g_loop_wb);
+        ndspChnSetPaused(CTR_NDSP_CH, false);
         g_stream_active = true;
-        g_last_wb_progress_us = now_us;
-    } else {
-        u64 since = now_us - g_last_wb_progress_us;
-        if (since > CTR_NDSP_STALL_US ||
-            (!ndspChnIsPlaying(CTR_NDSP_CH) && since > CTR_NDSP_STOPPED_US)) {
-            /* Wavebufs stuck QUEUED/PLAYING on a stopped DSP channel: hard reset */
-            log_ndsp_state("STALL", g_und_log_count, sys, active_wbufs, now_us);
-            plat_log("[audio_ndsp] NDSP stall (active=%u playing=%d %ums) - channel reset\n",
-                     (unsigned)active_wbufs, (int)ndspChnIsPlaying(CTR_NDSP_CH),
-                     (unsigned)(since / 1000ULL));
-            configure_ndsp_channel_locked();
-            active_wbufs = 0u;
+        g_underrun_latched = false;
+        g_need_fade_in = false;
+        g_last_rate_us = now_us;
+        g_wb_active = got / CTR_NDSP_BUF_FRAMES;
+        return;
+    }
+
+    /* 2. Steady-state streaming ahead of DSP cursor */
+    u32 play_pos = ndspChnGetSamplePos(CTR_NDSP_CH) & CTR_NDSP_DMA_MASK;
+    u32 raw_ahead = (g_write_pos - play_pos) & CTR_NDSP_DMA_MASK;
+
+    if (raw_ahead == 0u || raw_ahead > (CTR_NDSP_DMA_FRAMES / 2u)) {
+        if (!g_underrun_latched) {
+            g_underrun_latched = true;
+            g_need_fade_in = true;
+            g_und_log_count++;
+            if (g_und_log_count <= 15u || (g_und_log_count % 25u) == 0u) {
+                plat_log("[audio_ndsp] UND #%u play_pos=%u write=%u raw=%u q=%u out=%u cmd=%u "
+                         "rate=%.0f play=%d st=%u\n",
+                         (unsigned)g_und_log_count, (unsigned)play_pos, (unsigned)g_write_pos,
+                         (unsigned)raw_ahead, (unsigned)queued_frames_for(sys),
+                         (unsigned)spu_out_queued(sys), (unsigned)(sys ? spu_cmd_backlog(sys) : 0u),
+                         (double)g_applied_rate, (int)ndspChnIsPlaying(CTR_NDSP_CH),
+                         (unsigned)g_loop_wb.status);
+            }
             if (sys) {
                 __atomic_fetch_add(&sys->stats.spu_underruns, 1u, __ATOMIC_RELAXED);
-                sys->stats.audio_rearms++;
             }
-            if (queued_frames_for(sys) < CTR_NDSP_PRIME_FRAMES) {
-                g_wb_active = 0u;
-                return;
-            }
-            g_stream_active = true;
-            g_last_wb_progress_us = now_us;
+        }
+        if (queued_frames_for(sys) < (CTR_NDSP_BUF_FRAMES * 2u)) {
+            g_wb_active = 0u;
+            return;
+        }
+        play_pos = ndspChnGetSamplePos(CTR_NDSP_CH) & CTR_NDSP_DMA_MASK;
+        g_write_pos = (play_pos + CTR_NDSP_RECOVER_LEAD) & CTR_NDSP_DMA_MASK;
+        zero_dma_range((play_pos + CTR_NDSP_DSP_SAFE_MARGIN) & CTR_NDSP_DMA_MASK,
+                       (CTR_NDSP_RECOVER_LEAD - CTR_NDSP_DSP_SAFE_MARGIN) + CTR_NDSP_GUARD_FRAMES);
+        raw_ahead = CTR_NDSP_RECOVER_LEAD;
+    }
+
+    u32 avail = queued_frames_for(sys);
+    u32 room = (raw_ahead < CTR_NDSP_MAX_LEAD) ? (CTR_NDSP_MAX_LEAD - raw_ahead) : 0u;
+    u32 to_write = (avail < room) ? avail : room;
+
+    if (to_write > 0u) {
+        u32 old_w = g_write_pos;
+        u32 got = pop_samples_into_dma(sys, old_w, to_write);
+        if (got > 0u) {
+            g_wb_submitted++;
+            update_pcm_stats_and_fade_in(sys, old_w, got, g_need_fade_in);
+            g_need_fade_in = false;
+            g_underrun_latched = false;
+
+            u32 new_w = (old_w + got) & CTR_NDSP_DMA_MASK;
+            write_fade_tail(new_w);
+            flush_dma_range(old_w, got + CTR_NDSP_FADE_FRAMES);
+
+            /* Advance zero guard cleanly without touching newly written PCM or fade tail */
+            u32 guard_start_off = ((got + CTR_NDSP_FADE_FRAMES) > CTR_NDSP_GUARD_FRAMES)
+                                      ? (got + CTR_NDSP_FADE_FRAMES)
+                                      : CTR_NDSP_GUARD_FRAMES;
+            u32 guard_end_off = got + CTR_NDSP_GUARD_FRAMES;
+            zero_dma_range((old_w + guard_start_off) & CTR_NDSP_DMA_MASK,
+                           guard_end_off - guard_start_off);
+
+            g_write_pos = new_w;
+            raw_ahead += got;
         }
     }
 
-    if (g_stream_active) {
-        update_ndsp_rate(sys, total_queued_frames(sys, active_wbufs));
+    if (raw_ahead >= CTR_NDSP_MAX_LEAD && spu_out_queued(sys) > 4096u) {
+        trim_out_ring_to(sys, 2048u);
     }
 
-    /*
-     * Refill wavebufs in strict FIFO order (Core 0 only), FULL buffers only. While at
-     * least one wavebuf is still playing there is no reason to pad: the next
-     * psx_run_frame() supplies ~737 more frames well before NDSP needs them.
-     */
-    while (g_wbufs[g_wbuf_next].status == NDSP_WBUF_DONE ||
-           g_wbufs[g_wbuf_next].status == NDSP_WBUF_FREE) {
-        u32          avail = queued_frames_for(sys);
-        ndspWaveBuf *wb    = &g_wbufs[g_wbuf_next];
-        s16         *dst   = (s16 *)wb->data_vaddr;
-        u32          got;
-        if (avail < CTR_NDSP_BUF_FRAMES) {
-            break; /* wait for the next frame's samples — never splice silence */
-        }
-        if (avail >= CTR_SPU_HIGH_WATER + CTR_NDSP_BUF_FRAMES) {
-            u32 extra = (avail >= CTR_SPU_HIGH_WATER + CTR_NDSP_BUF_FRAMES * 3u)
-                            ? CTR_SPU_DRIFT_MAX
-                            : (CTR_SPU_DRIFT_MAX / 2u);
-            u32 n = pop_samples(sys, g_stretch, CTR_NDSP_BUF_FRAMES + extra);
-            got = resample_into(dst, CTR_NDSP_BUF_FRAMES, g_stretch, n);
-        } else {
-            got = pop_samples(sys, dst, CTR_NDSP_BUF_FRAMES);
-        }
-        if (got == 0u) {
-            break;
-        }
-        g_last_l = dst[(got - 1u) * 2u + 0u];
-        g_last_r = dst[(got - 1u) * 2u + 1u];
-
-        u32 buf_peak = 0u;
-        for (u32 i = 0u; i < got * 2u; i++) {
-            s32 smp = dst[i];
-            u32 a = (u32)(smp < 0 ? -smp : smp);
-            if (a > buf_peak) {
-                buf_peak = a;
-            }
-        }
-        g_pcm_peak = (buf_peak >= g_pcm_peak) ? buf_peak : ((g_pcm_peak * 15u + buf_peak) >> 4);
-
-        /* Clean Core 0's L1/L2 D-cache to FCRAM before the DSP reads the buffer */
-        (void)svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)dst, got * 4u);
-        GSPGPU_FlushDataCache(dst, got * 4u);
-
-        wb->nsamples = got;
-        ndspChnWaveBufAdd(CTR_NDSP_CH, wb);
-        g_wbuf_next = (g_wbuf_next + 1u) % CTR_NDSP_BUF_COUNT;
-        active_wbufs++;
-        g_wb_submitted++;
-        g_last_wb_progress_us = now_us;
-
-        if (!g_logged_first_audio && buf_peak > 16u) {
-            g_logged_first_audio = true;
-            plat_log("[audio_ndsp] audio active: wb=%u active=%u peak=%u spucnt=0x%04X\n",
-                     (unsigned)g_wb_submitted, (unsigned)active_wbufs, (unsigned)buf_peak,
-                     sys ? (unsigned)sys->spu.spucnt : 0u);
-        }
-    }
-    g_wb_active = active_wbufs;
+    u32 total_q = raw_ahead + queued_frames_for(sys);
+    update_ndsp_rate_drc(sys, raw_ahead, total_q, now_us);
+    g_wb_active = raw_ahead / CTR_NDSP_BUF_FRAMES;
 }
 
 /*
@@ -614,28 +686,23 @@ void ctr_audio_get_telemetry(const PsxSystem *sys, CtrAudioTelemetry *out) {
         return;
     }
     memset(out, 0, sizeof(*out));
-    u32 active_wbufs = 0u;
+    u32 lead = dma_lead_frames();
     if (g_ndsp_ready) {
-        for (u32 k = 0u; k < CTR_NDSP_BUF_COUNT; k++) {
-            if (g_wbufs[k].status == NDSP_WBUF_PLAYING || g_wbufs[k].status == NDSP_WBUF_QUEUED) {
-                active_wbufs++;
-            }
-        }
         out->playing = ndspChnIsPlaying(CTR_NDSP_CH);
     }
-    out->wb_active    = active_wbufs;
-    out->total_queued = total_queued_frames(sys, active_wbufs);
-    out->out_queued   = spu_out_queued(sys);
-    out->cmd_backlog  = sys ? spu_cmd_backlog(sys) : 0u;
+    out->wb_active = lead / CTR_NDSP_BUF_FRAMES;
+    out->total_queued = lead + queued_frames_for(sys);
+    out->out_queued = spu_out_queued(sys);
+    out->cmd_backlog = sys ? spu_cmd_backlog(sys) : 0u;
     if (sys) {
         u32 xw = __atomic_load_n(&sys->spu.xa_w, __ATOMIC_ACQUIRE);
         u32 xr = __atomic_load_n(&sys->spu.xa_r, __ATOMIC_ACQUIRE);
         out->xa_queued = xw - xr;
     }
-    out->ndsp_rate_hz     = (u32)(g_ndsp_rate + 0.5f);
-    out->rate_mode        = g_rate_mode;
+    out->ndsp_rate_hz = (u32)(g_applied_rate + 0.5f);
+    out->rate_mode = g_rate_mode;
     out->worker_render_us = __atomic_exchange_n(&g_worker_render_us, 0u, __ATOMIC_RELAXED);
-    out->worker_chunks    = __atomic_exchange_n(&g_worker_chunks, 0u, __ATOMIC_RELAXED);
+    out->worker_chunks = __atomic_exchange_n(&g_worker_chunks, 0u, __ATOMIC_RELAXED);
 }
 
 void ctr_audio_pump_core0(PsxSystem *sys) {
@@ -662,8 +729,8 @@ void plat_audio_push(const s16 *stereo, u32 frames) {
 
 void ctr_audio_shutdown(void) {
     __atomic_store_n(&g_bound_sys, NULL, __ATOMIC_RELEASE);
-    g_wbuf_next = 0u;
     g_stream_active = false;
+    g_write_pos = 0u;
     if (!g_ndsp_ready) {
         return;
     }
