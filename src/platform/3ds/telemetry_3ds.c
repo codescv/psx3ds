@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
 #include <netinet/in.h>
@@ -14,18 +15,28 @@
 #include "psx3ds/platform.h"
 
 #define CTR_TELEM_CFG_PATH      "sdmc:/psx3ds/telemetry.cfg"
-#define CTR_TELEM_SOC_BUF_BYTES 0x10000u
+#define CTR_TELEM_JSONL_PATH    "sdmc:/psx3ds/telemetry.jsonl"
+#define CTR_TELEM_SOC_BUF_N3DS  0x100000u
+#define CTR_TELEM_SOC_BUF_O3DS  0x40000u
 #define CTR_TELEM_DEFAULT_PORT  9333u
 #define CTR_TELEM_DEFAULT_INTV  30u
 
 static bool               g_active = false;
 static bool               g_send_logs = true;
+static bool               g_ac_inited = false;
+static bool               g_file_enabled = false;
 static u32                g_interval = CTR_TELEM_DEFAULT_INTV;
 static int                g_sock = -1;
 static u32               *g_soc_buf = NULL;
+static FILE              *g_telem_fp = NULL;
+static char               g_file_buf[16384];
 static struct sockaddr_in g_dst;
 static u64                g_t0_us = 0ULL;
 static u32                g_seq = 0u;
+static u32                g_tx_ok = 0u;
+static u32                g_tx_err = 0u;
+static int                g_first_err = 0;
+static int                g_last_err = 0;
 static LightLock          g_tx_lock = 1;
 
 static PsxStats           g_win_stats;
@@ -79,8 +90,9 @@ static u32 json_escape_buf(const char *in, u32 in_len, char *out, size_t cap) {
     return (u32)j;
 }
 
-static void send_packet_nonblock(const char *data, int len, bool try_only) {
-    if (!g_active || g_sock < 0 || !data || len <= 0) {
+static void send_packet_nonblock(const char *data, int len, bool try_only,
+                                 bool mirror_file, bool flush_file) {
+    if (!g_active || !data || len <= 0) {
         return;
     }
     if (try_only) {
@@ -91,8 +103,24 @@ static void send_packet_nonblock(const char *data, int len, bool try_only) {
         LightLock_Lock(&g_tx_lock);
     }
     if (g_active && g_sock >= 0) {
-        (void)sendto(g_sock, data, (size_t)len, MSG_DONTWAIT,
-                     (const struct sockaddr *)&g_dst, sizeof(g_dst));
+        ssize_t sent = sendto(g_sock, data, (size_t)len, 0,
+                              (const struct sockaddr *)&g_dst, sizeof(g_dst));
+        if (sent >= 0) {
+            g_tx_ok++;
+        } else {
+            int err = errno;
+            g_tx_err++;
+            if (g_first_err == 0) {
+                g_first_err = err;
+            }
+            g_last_err = err;
+        }
+    }
+    if (mirror_file && g_telem_fp) {
+        (void)fwrite(data, 1u, (size_t)len, g_telem_fp);
+        if (flush_file) {
+            (void)fflush(g_telem_fp);
+        }
     }
     LightLock_Unlock(&g_tx_lock);
 }
@@ -121,6 +149,7 @@ bool ctr_telemetry_init(const CtrHwInfo *hw) {
     u32  port = CTR_TELEM_DEFAULT_PORT;
     u32  interval = CTR_TELEM_DEFAULT_INTV;
     bool send_logs = true;
+    bool file_enabled = false;
 
     char line[256];
     while (fgets(line, sizeof(line), fp) != NULL) {
@@ -151,6 +180,9 @@ bool ctr_telemetry_init(const CtrHwInfo *hw) {
         } else if (strcmp(key, "logs") == 0) {
             send_logs = (strcmp(val, "0") != 0 && strcmp(val, "false") != 0 &&
                          strcmp(val, "off") != 0);
+        } else if (strcmp(key, "file") == 0) {
+            file_enabled = (strcmp(val, "1") == 0 || strcmp(val, "true") == 0 ||
+                            strcmp(val, "on") == 0);
         }
     }
     fclose(fp);
@@ -165,31 +197,67 @@ bool ctr_telemetry_init(const CtrHwInfo *hw) {
         return false;
     }
 
-    g_soc_buf = (u32 *)memalign(0x1000u, CTR_TELEM_SOC_BUF_BYTES);
+    Result ac_rc = acInit();
+    g_ac_inited = R_SUCCEEDED(ac_rc);
+    u32 wifi_st = 0u;
+    u32 wifi_ap = 0u;
+    if (g_ac_inited) {
+        (void)ACU_GetStatus(&wifi_st);
+        (void)ACU_GetWifiStatus(&wifi_ap);
+    } else {
+        plat_log("[telemetry] acInit failed (0x%08X)\n", (unsigned)ac_rc);
+    }
+
+    u32 soc_buf_bytes = (hw && hw->is_n3ds) ? CTR_TELEM_SOC_BUF_N3DS : CTR_TELEM_SOC_BUF_O3DS;
+    g_soc_buf = (u32 *)memalign(0x1000u, soc_buf_bytes);
     if (!g_soc_buf) {
-        plat_log("[telemetry] failed to allocate 64 KiB soc buffer\n");
+        if (g_ac_inited) {
+            acExit();
+            g_ac_inited = false;
+        }
+        plat_log("[telemetry] failed to allocate %u KiB soc buffer\n",
+                 (unsigned)(soc_buf_bytes >> 10));
         return false;
     }
 
-    Result rc = socInit(g_soc_buf, CTR_TELEM_SOC_BUF_BYTES);
+    Result rc = socInit(g_soc_buf, soc_buf_bytes);
     if (R_FAILED(rc)) {
         free(g_soc_buf);
         g_soc_buf = NULL;
+        if (g_ac_inited) {
+            acExit();
+            g_ac_inited = false;
+        }
         plat_log("[telemetry] socInit failed (0x%08X)\n", (unsigned)rc);
         return false;
     }
 
-    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
+        int sock_err = errno;
         (void)socExit();
         free(g_soc_buf);
         g_soc_buf = NULL;
-        plat_log("[telemetry] UDP socket() failed\n");
+        if (g_ac_inited) {
+            acExit();
+            g_ac_inited = false;
+        }
+        plat_log("[telemetry] UDP socket() failed (errno=%d)\n", sock_err);
         return false;
     }
+
+    struct sockaddr_in local_addr;
+    memset(&local_addr, 0, sizeof(local_addr));
+    local_addr.sin_family = AF_INET;
+    local_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    local_addr.sin_port = htons(0);
+    if (bind(fd, (const struct sockaddr *)&local_addr, sizeof(local_addr)) < 0) {
+        plat_log("[telemetry] warn: UDP bind(0) failed (errno=%d)\n", errno);
+    }
+
     int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) {
-        (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        plat_log("[telemetry] warn: fcntl(O_NONBLOCK) failed (errno=%d)\n", errno);
     }
 
     memset(&g_dst, 0, sizeof(g_dst));
@@ -200,9 +268,24 @@ bool ctr_telemetry_init(const CtrHwInfo *hw) {
     g_sock = fd;
     g_interval = interval;
     g_send_logs = send_logs;
+    g_file_enabled = file_enabled;
+    g_tx_ok = 0u;
+    g_tx_err = 0u;
+    g_first_err = 0;
+    g_last_err = 0;
     g_t0_us = plat_time_us();
     g_seq = 0u;
     reset_window(g_t0_us);
+
+    if (g_file_enabled) {
+        g_telem_fp = fopen(CTR_TELEM_JSONL_PATH, "w");
+        if (g_telem_fp) {
+            (void)setvbuf(g_telem_fp, g_file_buf, _IOFBF, sizeof(g_file_buf));
+        } else {
+            plat_log("[telemetry] warn: failed to open %s\n", CTR_TELEM_JSONL_PATH);
+        }
+    }
+
     __atomic_store_n(&g_active, true, __ATOMIC_RELEASE);
 
     char hello[256];
@@ -213,29 +296,53 @@ bool ctr_telemetry_init(const CtrHwInfo *hw) {
         (unsigned)g_interval, (int)g_send_logs);
     if (hlen > 0) {
         if (hlen >= (int)sizeof(hello)) hlen = (int)sizeof(hello) - 1;
-        send_packet_nonblock(hello, hlen, false);
+        send_packet_nonblock(hello, hlen, false, true, true);
     }
 
-    plat_log("[telemetry] UDP streaming -> %s:%u (interval=%u, logs=%d)\n",
-             host, (unsigned)port, (unsigned)g_interval, (int)g_send_logs);
+    struct in_addr local_ip;
+    local_ip.s_addr = (in_addr_t)gethostid();
+    char self_ip[32];
+    snprintf(self_ip, sizeof(self_ip), "%s", inet_ntoa(local_ip));
+
+    plat_log("[telemetry] UDP -> %s:%u (self=%s wifi=%u/%u hello_ok=%u err=%u errno=%d file=%d)\n",
+             host, (unsigned)port, self_ip, (unsigned)wifi_st, (unsigned)wifi_ap,
+             (unsigned)g_tx_ok, (unsigned)g_tx_err, g_first_err,
+             g_telem_fp ? 1 : 0);
     return true;
 }
 
 void ctr_telemetry_shutdown(void) {
     bool had_buf = (g_soc_buf != NULL);
-    __atomic_store_n(&g_active, false, __ATOMIC_RELEASE);
+    bool was_active = __atomic_exchange_n(&g_active, false, __ATOMIC_ACQ_REL);
 
     LightLock_Lock(&g_tx_lock);
+    u32 tx_ok = g_tx_ok;
+    u32 tx_err = g_tx_err;
+    int last_err = g_last_err;
     if (g_sock >= 0) {
         closesocket(g_sock);
         g_sock = -1;
     }
+    if (g_telem_fp) {
+        (void)fflush(g_telem_fp);
+        (void)fclose(g_telem_fp);
+        g_telem_fp = NULL;
+    }
     LightLock_Unlock(&g_tx_lock);
+
+    if (was_active) {
+        plat_log("[telemetry] shutdown tx_ok=%u tx_err=%u last_errno=%d\n",
+                 (unsigned)tx_ok, (unsigned)tx_err, last_err);
+    }
 
     if (had_buf) {
         (void)socExit();
         free(g_soc_buf);
         g_soc_buf = NULL;
+    }
+    if (g_ac_inited) {
+        acExit();
+        g_ac_inited = false;
     }
 }
 
@@ -289,7 +396,7 @@ void ctr_telemetry_on_boot(const PsxSystem *sys, const CtrHwInfo *hw, const char
         (int)sys->spu.async_mode, (int)sys->cfg.spu_reverb, (unsigned)sys->gpu.disp.pal);
     if (n > 0) {
         if (n >= (int)sizeof(pkt)) n = (int)sizeof(pkt) - 1;
-        send_packet_nonblock(pkt, n, false);
+        send_packet_nonblock(pkt, n, false, true, true);
     }
 }
 
@@ -312,7 +419,7 @@ void ctr_telemetry_send_log(const char *line, u32 len) {
                      (unsigned)t_ms, msg_esc);
     if (n > 0) {
         if (n >= (int)sizeof(pkt)) n = (int)sizeof(pkt) - 1;
-        send_packet_nonblock(pkt, n, true);
+        send_packet_nonblock(pkt, n, true, false, false);
     }
 }
 
@@ -402,7 +509,7 @@ void ctr_telemetry_frame(const PsxSystem *sys, const CtrHwInfo *hw) {
 
     if (plen > 0) {
         if (plen >= (int)sizeof(pkt)) plen = (int)sizeof(pkt) - 1;
-        send_packet_nonblock(pkt, plen, false);
+        send_packet_nonblock(pkt, plen, false, true, (g_seq % 10u) == 0u);
     }
 
     reset_window(now_us);
