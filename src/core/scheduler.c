@@ -28,6 +28,7 @@ void sched_reset(PsxSystem *sys) {
     sys->cpu.gte_scratch[5] = 0u;
     sys->cpu.gte_scratch[6] = 0u;
     sys->cpu.gte_scratch[7] = 0u;
+    sys->timers.poll_t1_streak = 0u;
 }
 
 void sched_state(PsxSystem *sys, StateIO *st) {
@@ -155,6 +156,7 @@ void sched_run(PsxSystem *sys) {
     Scheduler *s = &sys->sched;
     PsxCpu *c = &sys->cpu;
     c->gte_scratch[5] = 0u;
+    sys->timers.poll_t1_streak = 0u;
 
     s32 raw_consumed = c->slice_len - c->cycles_left;
     if (raw_consumed < 0) {

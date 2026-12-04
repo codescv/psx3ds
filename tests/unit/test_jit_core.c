@@ -1332,6 +1332,99 @@ static int test_idle_and_counted_loops(void) {
                        read_ram32(&g_sys[eng], 0x11004u) == 10u,
                    "multi-block mutating loop did NOT trigger idle_skip");
     }
+
+    /* 7. Runtime HBlank-clocked Timer 1 jal GetRCnt spin (outside single/dual static loop) */
+    const u32 callee_get_rcnt[] = {
+        M_LHU(R_V0, 0x1110, R_GP),
+        M_NOP,
+        M_JR(R_RA),
+        M_NOP
+    };
+    const u32 caller_get_rcnt[] = {
+        M_LUI(R_GP, 0x1F80u),
+        M_LUI(R_S0, 0x8001u),
+        M_ORI(R_S0, R_S0, 0x1000u),
+        /* 3 (loop_head): */
+        M_JAL(0x80010100u),
+        M_NOP,
+        M_BEQ(R_V0, R_ZERO, -3),    /* -> idx 3 (loop_head) */
+        M_NOP,
+        /* 7 (halt): */
+        M_SW(R_V0, 0, R_S0),
+        M_BEQ(R_ZERO, R_ZERO, -2),
+        M_NOP
+    };
+    u32 rcnt_halt_va = base + 7u * 4u;
+    for (int eng = 1; eng <= 2; ++eng) {
+        test_sys_prepare(&g_sys[eng], base);
+        write_code(&g_sys[eng], 0x10000u, caller_get_rcnt, 10u);
+        write_code(&g_sys[eng], 0x10100u, callee_get_rcnt, 4u);
+        write_ram32(&g_sys[eng], 0x11000u, 0u);
+        g_sys[eng].timers.t[1].rate_num = 0u;
+        g_sys[eng].timers.t[1].base_value = 0u;
+        g_sys[eng].timers.poll_t1_streak = 0u;
+        g_sys[eng].cpu.idle_skip = 0u;
+        g_sys[eng].cpu.cycles_left = 2000;
+        g_sys[eng].cpu.slice_len = 2000;
+        if (eng == 1) {
+            cpu_cached_run(&g_sys[eng]);
+        } else {
+            jit_run(&g_sys[eng]);
+        }
+        CHECK_TRUE(g_sys[eng].stats.idle_skips > 0u && g_sys[eng].cpu.idle_skip == 1u &&
+                       g_sys[eng].cpu.cycles_left <= 0,
+                   "HBlank-clocked Timer 1 jal GetRCnt spin triggered idle_skip");
+
+        /* Advancing Timer 1 MUST exit loop cleanly at halt */
+        g_sys[eng].timers.t[1].base_value = 1u;
+        g_sys[eng].cpu.idle_skip = 0u;
+        g_sys[eng].timers.poll_t1_streak = 0u;
+        run_engine_until_halt(&g_sys[eng], eng == 2, rcnt_halt_va, 1000, 16u);
+        CHECK_TRUE(g_sys[eng].cpu.pc == rcnt_halt_va && g_sys[eng].cpu.gpr[R_V0] == 1u &&
+                       read_ram32(&g_sys[eng], 0x11000u) == 1u,
+                   "Timer 1 jal GetRCnt spin exited cleanly when Timer 1 ticked");
+    }
+
+    /* 8. Timer 1 read loop with MMIO write between reads MUST NOT trigger idle_skip */
+    const u32 caller_mmio_write[] = {
+        M_LUI(R_GP, 0x1F80u),
+        M_LUI(R_S0, 0x8001u),
+        M_ORI(R_S0, R_S0, 0x1000u),
+        M_ORI(R_S1, R_ZERO, 0u),
+        /* 4 (loop_head): */
+        M_JAL(0x80010100u),
+        M_NOP,
+        M_SW(R_S1, 0x1128, R_GP),   /* Timer 2 target MMIO write resets poll_t1_streak */
+        M_ADDIU(R_S1, R_S1, 1),
+        M_SLTI(R_T2, R_S1, 12),
+        M_BNE(R_T2, R_ZERO, -6),    /* -> idx 4 (loop_head) */
+        M_NOP,
+        /* 11 (halt): */
+        M_SW(R_S1, 0, R_S0),
+        M_BEQ(R_ZERO, R_ZERO, -2),
+        M_NOP
+    };
+    for (int eng = 1; eng <= 2; ++eng) {
+        test_sys_prepare(&g_sys[eng], base);
+        write_code(&g_sys[eng], 0x10000u, caller_mmio_write, 14u);
+        write_code(&g_sys[eng], 0x10100u, callee_get_rcnt, 4u);
+        write_ram32(&g_sys[eng], 0x11000u, 0u);
+        g_sys[eng].timers.t[1].rate_num = 0u;
+        g_sys[eng].timers.t[1].base_value = 0u;
+        g_sys[eng].timers.poll_t1_streak = 0u;
+        g_sys[eng].cpu.idle_skip = 0u;
+        g_sys[eng].cpu.cycles_left = 1000;
+        g_sys[eng].cpu.slice_len = 1000;
+        if (eng == 1) {
+            cpu_cached_run(&g_sys[eng]);
+        } else {
+            jit_run(&g_sys[eng]);
+        }
+        CHECK_TRUE(g_sys[eng].stats.idle_skips == 0u && g_sys[eng].cpu.idle_skip == 0u &&
+                       g_sys[eng].cpu.gpr[R_S1] == 12u &&
+                       read_ram32(&g_sys[eng], 0x11000u) == 12u,
+                   "Timer 1 read loop with MMIO write did NOT trigger idle_skip");
+    }
     return 0;
 }
 

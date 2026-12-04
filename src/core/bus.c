@@ -656,6 +656,7 @@ static void bus_write_slow_common(PsxCpu *c, u32 a, u32 v, u32 width) {
     }
 
     if (ph >= PSX_MMIO_PHYS && ph < (PSX_MMIO_PHYS + PSX_MMIO_SIZE)) {
+        sys->timers.poll_t1_streak = 0u;
         mmio_dispatch_write(sys, ph, v, width);
         return;
     }

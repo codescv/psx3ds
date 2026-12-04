@@ -19,6 +19,11 @@ typedef struct PsxTimers {
     u32  scanline;
     u32  line_frac_q16;
     bool in_vblank;
+    /* Runtime-only HBlank-clocked Timer 1 busy-wait detector (not serialized) */
+    u32  poll_t1_val;
+    u32  poll_t1_last_cyc;
+    u32  poll_t1_gte;
+    u32  poll_t1_streak;
 } PsxTimers;
 
 void timers_init(PsxSystem *sys);

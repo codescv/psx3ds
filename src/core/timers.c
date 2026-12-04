@@ -554,7 +554,29 @@ static u32 timers_mmio_read(PsxSystem *sys, u32 addr, u32 width) {
     u32 reg = (off >> 2) & 3u;
     u32 shift = (addr & 3u) * 8u;
     if (reg == 0u && idx == 1u && sys->timers.t[1].rate_num == 0u) {
-        return ((sys->timers.t[1].base_value & 0xFFFFu) >> shift) & tmr_width_mask(width);
+        u32 cur_val = sys->timers.t[1].base_value & 0xFFFFu;
+        if (sys->cfg.jit_idle_skip && sys->cpu.in_jit != 0u && sys->cpu.cycles_left > 64) {
+            psx_tick_t now = sched_now(sys);
+            u32 gte_sum = sys->stats.gte_inline + sys->stats.gte_helper;
+            if (sys->timers.poll_t1_streak > 0u &&
+                cur_val == sys->timers.poll_t1_val &&
+                gte_sum == sys->timers.poll_t1_gte &&
+                (u32)(now - sys->timers.poll_t1_last_cyc) <= 240u) {
+                sys->timers.poll_t1_streak++;
+                if (sys->timers.poll_t1_streak >= 8u) {
+                    sys->timers.poll_t1_streak = 0u;
+                    sys->cpu.idle_skip = 1u;
+                    sys->cpu.cycles_left = 0;
+                    sys->stats.idle_skips++;
+                }
+            } else {
+                sys->timers.poll_t1_streak = 1u;
+            }
+            sys->timers.poll_t1_val = cur_val;
+            sys->timers.poll_t1_last_cyc = now;
+            sys->timers.poll_t1_gte = gte_sum;
+        }
+        return (cur_val >> shift) & tmr_width_mask(width);
     }
     psx_tick_t now = sched_now(sys);
     u32 val = 0u;
@@ -681,6 +703,12 @@ void timers_state(PsxSystem *sys, StateIO *st) {
     state_u32(st, &tm->scanline);
     state_u32(st, &tm->line_frac_q16);
     state_bool(st, &tm->in_vblank);
+    if (!st->writing) {
+        tm->poll_t1_val = 0u;
+        tm->poll_t1_last_cyc = 0u;
+        tm->poll_t1_gte = 0u;
+        tm->poll_t1_streak = 0u;
+    }
 }
 
 void timers_shutdown(PsxSystem *sys) {

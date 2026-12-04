@@ -14,7 +14,7 @@
  *     a 16,384-frame (64 KiB, ~371 ms) circular PCM16 DMA buffer in LINEAR RAM and stream
  *     continuously ahead of ndspChnGetSamplePos(CTR_NDSP_CH).
  *   - Dynamic Rate Control (DRC) smoothly scales the TeakLite hardware resampler around
- *     44,228 Hz (NTSC) / 44,312 Hz (PAL) within [0.97x, 1.02x] based on ring lead so
+ *     44,228 Hz (NTSC) / 44,312 Hz (PAL) within [0.96x, 1.03x] based on ring lead so
  *     minor frame-time jitter is absorbed silently without audible pitch/speed shifts.
  *   - A 4,096-frame (93 ms) pre-flushed zero guard (preceded by a 96-frame linear fade
  *     tail) is always maintained ahead of g_write_pos so even a heavy CPU/loading stall
@@ -31,13 +31,11 @@
 #define CTR_NDSP_DMA_FRAMES      16384u /* 64 KiB stereo PCM16 (power-of-two, ~371 ms) */
 #define CTR_NDSP_DMA_MASK        (CTR_NDSP_DMA_FRAMES - 1u)
 #define CTR_NDSP_BUF_FRAMES      735u   /* 44100 / 60 = 735 stereo frames (16.67 ms) */
-#define CTR_NDSP_PRIME_FRAMES    3675u  /* 83.3 ms initial prime matching steady-state target */
+#define CTR_NDSP_PRIME_FRAMES    4040u  /* 91.6 ms initial prime matching steady-state target */
 #define CTR_NDSP_LOW_FLOOR       1470u  /* 33.3 ms: full MIN_FACTOR rate stretch floor */
-#define CTR_NDSP_LOW_LEAD        2572u  /* 58.3 ms: begin gentle downward rate stretch */
-#define CTR_NDSP_TARGET_LEAD     3675u  /* 83.3 ms steady-state DMA ring lead */
-#define CTR_NDSP_HIGH_LEAD       4777u  /* 108.3 ms: begin gentle upward catch-up */
+#define CTR_NDSP_TARGET_LEAD     4040u  /* 91.6 ms steady-state DMA ring lead */
 #define CTR_NDSP_MAX_LEAD        6615u  /* 150.0 ms: max write lead ahead of DSP cursor */
-#define CTR_NDSP_RECOVER_LEAD    1470u  /* 33.3 ms lead when recovering from hard freeze */
+#define CTR_NDSP_RECOVER_LEAD    512u   /* 11.6 ms safe lead when recovering from hard freeze */
 #define CTR_NDSP_DSP_SAFE_MARGIN 256u   /* 5.8 ms cursor margin never overwritten on recovery */
 #define CTR_NDSP_GUARD_FRAMES    4096u  /* 92.9 ms zeroed + flushed silence guard ahead */
 #define CTR_NDSP_FADE_FRAMES     96u    /* 2.2 ms linear fade-out/in ramp */
@@ -45,8 +43,8 @@
 /* Base NDSP rates matched to the host 60.00 Hz NTSC / 50.00 Hz PAL pacer */
 #define CTR_NDSP_RATE_NTSC       44228.0f
 #define CTR_NDSP_RATE_PAL        44312.0f
-#define CTR_NDSP_MIN_FACTOR      0.97f  /* -3.0% max gentle stretch (preserves pitch) */
-#define CTR_NDSP_MAX_FACTOR      1.02f  /* +2.0% gentle catch-up */
+#define CTR_NDSP_MIN_FACTOR      0.96f  /* -4.0% max gentle stretch (preserves pitch) */
+#define CTR_NDSP_MAX_FACTOR      1.03f  /* +3.0% gentle catch-up */
 #define CTR_NDSP_DRC_INTERVAL_US 12000ULL
 #define CTR_NDSP_RING_FRAMES     8192u
 #define CTR_NDSP_RING_MASK       (CTR_NDSP_RING_FRAMES - 1u)
@@ -481,28 +479,27 @@ static void update_ndsp_rate_drc(PsxSystem *sys, u32 raw_ahead, u32 total_q, u64
     bool pal = (sys->gpu.disp.pal != 0u);
     float base = pal ? CTR_NDSP_RATE_PAL : CTR_NDSP_RATE_NTSC;
     float factor = 1.0f;
+    u32 eff_lead = (raw_ahead < total_q) ? raw_ahead : total_q;
 
-    if (raw_ahead < CTR_NDSP_LOW_LEAD) {
-        float t = (raw_ahead <= CTR_NDSP_LOW_FLOOR)
+    if (eff_lead < CTR_NDSP_TARGET_LEAD) {
+        float t = (eff_lead <= CTR_NDSP_LOW_FLOOR)
                       ? 0.0f
-                      : (float)(raw_ahead - CTR_NDSP_LOW_FLOOR) /
-                            (float)(CTR_NDSP_LOW_LEAD - CTR_NDSP_LOW_FLOOR);
+                      : (float)(eff_lead - CTR_NDSP_LOW_FLOOR) /
+                            (float)(CTR_NDSP_TARGET_LEAD - CTR_NDSP_LOW_FLOOR);
         factor = CTR_NDSP_MIN_FACTOR + (1.0f - CTR_NDSP_MIN_FACTOR) * t;
-    } else if (total_q > CTR_NDSP_HIGH_LEAD) {
-        float excess = (float)(total_q - CTR_NDSP_HIGH_LEAD) / 3000.0f;
+    } else if (total_q > CTR_NDSP_TARGET_LEAD) {
+        float excess = (float)(total_q - CTR_NDSP_TARGET_LEAD) /
+                       (float)(CTR_NDSP_MAX_LEAD - CTR_NDSP_TARGET_LEAD);
         if (excess > 1.0f) {
             excess = 1.0f;
         }
         factor = 1.0f + (CTR_NDSP_MAX_FACTOR - 1.0f) * excess;
-    } else {
-        float err = ((float)total_q - (float)CTR_NDSP_TARGET_LEAD) / (float)CTR_NDSP_TARGET_LEAD;
-        factor = 1.0f + 0.004f * err;
     }
 
     float target = base * factor;
-    g_ndsp_rate += (target - g_ndsp_rate) * 0.12f;
+    g_ndsp_rate += (target - g_ndsp_rate) * 0.15f;
 
-    if (abs_f32(g_ndsp_rate - g_applied_rate) >= 12.0f) {
+    if (abs_f32(g_ndsp_rate - g_applied_rate) >= 6.0f) {
         g_applied_rate = g_ndsp_rate;
         ndspChnSetRate(CTR_NDSP_CH, g_applied_rate);
     }
