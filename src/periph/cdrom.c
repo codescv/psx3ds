@@ -256,6 +256,9 @@ static void cd_exec_command(PsxSystem *sys, u8 cmd) {
         }
         cd->setloc_lba     = cd_msf_to_lba(mm, ss, ff);
         cd->setloc_pending = true;
+        if (cd_disc_present(cd) && cd->setloc_lba < cd->img->total_lba) {
+            cdrom_ra_seek(sys, cd->setloc_lba);
+        }
         cd_queue_int_1b(sys, CD_INT3_ACK, cd_make_stat(cd), PSX_CD_ACK_CYCLES);
         break;
     }

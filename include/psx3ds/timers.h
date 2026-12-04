@@ -23,6 +23,7 @@ typedef struct PsxTimers {
     u32  poll_t1_val;
     u32  poll_t1_last_cyc;
     u32  poll_t1_gte;
+    u32  poll_t1_ra;
     u32  poll_t1_streak;
 } PsxTimers;
 

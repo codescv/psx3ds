@@ -9,7 +9,7 @@
  *     postgaps, raw 2352B Mode 1/Mode 2 sectors, cooked 2048B/2324B/2336B
  *     header synthesis, and big-endian -> little-endian 16-bit PCM CD-DA swap
  *     (compiled to ARMv6K REV16 2-samples-per-word SWAR loop).
- *   - 8-slot LRU decoded hunk cache (~156 KB on N3DS/Host, 4-slot ~78 KB on
+ *   - 64-slot LRU decoded hunk cache (~1.25 MiB on N3DS/Host, 4-slot ~78 KB on
  *     O3DS small_mem) + libchdr compressed SD readahead window, serialized via
  *     CdImage::io_lock / g_cd_io_lock so Core 2 async 128-sector readahead
  *     decompresses each 8-sector hunk once off Core 0.
@@ -24,9 +24,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CHD_CACHE_SLOTS_LARGE   8u
+#define CHD_CACHE_SLOTS_LARGE   64u
 #define CHD_CACHE_SLOTS_SMALL   4u
-#define CHD_RA_BUDGET_LARGE     (128u * 1024u)
+#define CHD_RA_BUDGET_LARGE     (256u * 1024u)
 #define CHD_RA_BUDGET_SMALL     (64u * 1024u)
 #define CHD_INVALID_HUNK        0xFFFFFFFFu
 

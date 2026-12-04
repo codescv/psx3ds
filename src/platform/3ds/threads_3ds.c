@@ -227,9 +227,9 @@ static void cd_core2_worker(void *arg) {
         }
         u32 n = 0u;
         if (sys && !__atomic_load_n(&sys->quit, __ATOMIC_ACQUIRE)) {
-            n = cdrom_ra_pump(sys, 8u);
+            n = cdrom_ra_pump(sys, 4u);
         }
-        plat_sleep_us(n != 0u ? 500u : 2000u);
+        plat_sleep_us(n != 0u ? 200u : 1000u);
     }
 }
 
@@ -274,16 +274,13 @@ void ctr_threads_start_workers(PsxSystem *sys, CtrHwInfo *hw) {
      * starved completely.
      */
     if (hw->spu_worker_core == 2) {
-        /* SPU owns Core 2 -> CD readahead on Core 1 at 0x2F, then 0x30 */
-        if (hw->syscore_pct > 0u) {
+        /* SPU owns Core 2 at 0x2F: run CD readahead on Core 2 at 0x30 (unthrottled AppCore) */
+        g_cd_worker = ctr_thread_create_ex(cd_core2_worker, sys, 32768u, main_prio, 2, false);
+        if (!g_cd_worker && hw->syscore_pct > 0u) {
             g_cd_worker = ctr_thread_create_ex(cd_core2_worker, sys, 32768u, spu_prio, 1, false);
             if (!g_cd_worker && spu_prio != main_prio) {
                 g_cd_worker = ctr_thread_create_ex(cd_core2_worker, sys, 32768u, main_prio, 1, false);
             }
-        }
-        if (!g_cd_worker) {
-            /* Share Core 2 at 0x30: the 0x2F SPU worker always preempts it */
-            g_cd_worker = ctr_thread_create_ex(cd_core2_worker, sys, 32768u, main_prio, 2, false);
         }
         if (!g_cd_worker) {
             g_cd_worker = plat_thread_create(cd_core2_worker, sys, 32768u, spu_prio, 1);

@@ -31,10 +31,10 @@
 #define CTR_NDSP_DMA_FRAMES      16384u /* 64 KiB stereo PCM16 (power-of-two, ~371 ms) */
 #define CTR_NDSP_DMA_MASK        (CTR_NDSP_DMA_FRAMES - 1u)
 #define CTR_NDSP_BUF_FRAMES      735u   /* 44100 / 60 = 735 stereo frames (16.67 ms) */
-#define CTR_NDSP_PRIME_FRAMES    4040u  /* 91.6 ms initial prime matching steady-state target */
+#define CTR_NDSP_PRIME_FRAMES    4410u  /* 100.0 ms initial prime matching steady-state target */
 #define CTR_NDSP_LOW_FLOOR       1470u  /* 33.3 ms: full MIN_FACTOR rate stretch floor */
-#define CTR_NDSP_TARGET_LEAD     4040u  /* 91.6 ms steady-state DMA ring lead */
-#define CTR_NDSP_MAX_LEAD        6615u  /* 150.0 ms: max write lead ahead of DSP cursor */
+#define CTR_NDSP_TARGET_LEAD     4410u  /* 100.0 ms steady-state DMA ring lead */
+#define CTR_NDSP_MAX_LEAD        7350u  /* 166.7 ms: max write lead ahead of DSP cursor */
 #define CTR_NDSP_RECOVER_LEAD    512u   /* 11.6 ms safe lead when recovering from hard freeze */
 #define CTR_NDSP_DSP_SAFE_MARGIN 256u   /* 5.8 ms cursor margin never overwritten on recovery */
 #define CTR_NDSP_GUARD_FRAMES    4096u  /* 92.9 ms zeroed + flushed silence guard ahead */

@@ -19,3 +19,7 @@ PsxResult gpu_hw_backend_create(PsxSystem *sys, const GpuBackend **be, void **se
     }
     return PSX_ERR_NOT_IMPL;
 }
+
+void gpu_hw_set_vblank_swap_guard(bool enable) {
+    (void)enable;
+}

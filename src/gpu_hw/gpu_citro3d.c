@@ -111,6 +111,7 @@ typedef struct GpuHwState {
 
     C3D_Tex           white_tex;
     bool              white_tex_ready;
+    const C3D_Tex    *cur_tex;        /* C3D_Tex* currently bound on TU0, NULL = unknown */
     u8                cur_tev;        /* GpuHwTexMode currently programmed, 0xFF = unknown */
     u8                cur_stencil;    /* effective stencil_mode programmed, 0xFF = unknown */
     u8                cur_alpha_mode; /* GpuHwAlphaMode programmed, 0xFF = unknown */
@@ -143,17 +144,28 @@ typedef struct GpuHwState {
     bool              vram_cleared_once;
     u32               skip_counter;
     u64               last_present_us;
+    u32               last_disp_vblank;
+    bool              has_disp_vblank;
+    bool              skipped_prev_vb;
 
     GpuDrawEnv        cur_env;
     GpuTexCache       texcache;
 
     /* 64x32 cell bitmasks (16x16 VRAM cells) for GPU<->CPU shadow coherence */
     u64               gpu_dirty_rows[GPU_HW_CELL_ROWS];
+    u64               gpu_dirty_cols_union;
+    u32               gpu_dirty_rows_mask;
     u64               cpu_dirty_rows[GPU_HW_CELL_ROWS];
     bool              any_cpu_dirty;
     /* Exact 8x8-tile CPU upload mask (128 x 64 tiles): only these tiles are re-uploaded */
     u64               cpu_dirty_tiles[GPU_HW_TILE_ROWS][GPU_HW_TILE_WORDS];
 } GpuHwState;
+
+static bool g_vblank_swap_guard = false;
+
+void gpu_hw_set_vblank_swap_guard(bool enable) {
+    g_vblank_swap_guard = enable;
+}
 
 /* --------------------------------------------------------------------------
  * Dirty Grid Helpers
@@ -165,8 +177,10 @@ static bool grid_overlaps_rect(const u64 grid[GPU_HW_CELL_ROWS], u16 x, u16 y, u
     if (cols == 0ULL || rows == 0u) {
         return false;
     }
-    for (u32 r = 0; r < GPU_HW_CELL_ROWS; ++r) {
-        if ((rows & (1u << r)) != 0u && (grid[r] & cols) != 0ULL) {
+    while (rows != 0u) {
+        u32 r = (u32)__builtin_ctz(rows);
+        rows &= rows - 1u;
+        if ((grid[r] & cols) != 0ULL) {
             return true;
         }
     }
@@ -177,11 +191,46 @@ static void grid_mark_rect(u64 grid[GPU_HW_CELL_ROWS], u16 x, u16 y, u16 w, u16 
     u64 cols = 0ULL;
     u32 rows = 0u;
     gpu_vram_rect_cell_masks(x, y, w, h, &cols, &rows);
-    for (u32 r = 0; r < GPU_HW_CELL_ROWS; ++r) {
-        if ((rows & (1u << r)) != 0u) {
-            grid[r] |= cols;
+    while (rows != 0u) {
+        u32 r = (u32)__builtin_ctz(rows);
+        rows &= rows - 1u;
+        grid[r] |= cols;
+    }
+}
+
+static void gpu_dirty_rebuild_summary(GpuHwState *st) {
+    u64 cols_u = 0ULL;
+    u32 rows_m = 0u;
+    for (u32 r = 0u; r < GPU_HW_CELL_ROWS; ++r) {
+        u64 v = st->gpu_dirty_rows[r];
+        if (v != 0ULL) {
+            cols_u |= v;
+            rows_m |= (1u << r);
         }
     }
+    st->gpu_dirty_cols_union = cols_u;
+    st->gpu_dirty_rows_mask = rows_m;
+}
+
+static bool gpu_dirty_overlaps_rect(const GpuHwState *st, u16 x, u16 y, u16 w, u16 h) {
+    if (st->gpu_dirty_rows_mask == 0u) {
+        return false;
+    }
+    u64 cols = 0ULL;
+    u32 rows = 0u;
+    gpu_vram_rect_cell_masks(x, y, w, h, &cols, &rows);
+    u32 m = rows & st->gpu_dirty_rows_mask;
+    if (m == 0u || (st->gpu_dirty_cols_union & cols) == 0ULL) {
+        return false;
+    }
+    while (m != 0u) {
+        u32 r = (u32)__builtin_ctz(m);
+        m &= m - 1u;
+        if ((st->gpu_dirty_rows[r] & cols) != 0ULL) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void mark_cpu_dirty(GpuHwState *st, u16 x, u16 y, u16 w, u16 h) {
@@ -220,6 +269,7 @@ static void configure_common_pipeline(GpuHwState *st) {
     bind_current_ring(st);
     C3D_CullFace(GPU_CULL_NONE);
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    st->cur_tex = NULL;
     st->cur_tev = 0xFFu; /* force PICA200 state re-programming on next batch */
     st->cur_stencil = 0xFFu;
     st->cur_alpha_mode = 0xFFu;
@@ -483,18 +533,27 @@ static void flush_batch(GpuHwState *st) {
         st->cur_sc_y1 = k->sc_y1;
     }
 
+    const C3D_Tex *bind_tex;
+    u16 uv_w, uv_h;
     if (k->tex_slot >= 0 && k->tex_slot < (s16)GPU_HW_TEXCACHE_SLOTS) {
-        C3D_Tex *tex = (C3D_Tex *)st->texcache.slots[k->tex_slot].hw_tex;
-        C3D_TexBind(0, tex);
-        set_uv_transform(st, GPU_HW_TEXPAGE_DIM, GPU_HW_TEXPAGE_DIM);
+        bind_tex = (const C3D_Tex *)st->texcache.slots[k->tex_slot].hw_tex;
+        uv_w = GPU_HW_TEXPAGE_DIM;
+        uv_h = GPU_HW_TEXPAGE_DIM;
     } else if (k->tex_slot == HW_SLOT_UPLOAD) {
-        C3D_TexBind(0, &st->upload_tex);
-        set_uv_transform(st, GPU_HW_VRAM_W, GPU_HW_VRAM_H);
+        bind_tex = &st->upload_tex;
+        uv_w = GPU_HW_VRAM_W;
+        uv_h = GPU_HW_VRAM_H;
     } else {
         /* untextured-only batch: vertex alpha 0 ignores the (white) texture sample */
-        C3D_TexBind(0, &st->white_tex);
-        set_uv_transform(st, 8u, 8u);
+        bind_tex = &st->white_tex;
+        uv_w = 8u;
+        uv_h = 8u;
     }
+    if (bind_tex != st->cur_tex) {
+        C3D_TexBind(0, (C3D_Tex *)bind_tex);
+        st->cur_tex = bind_tex;
+    }
+    set_uv_transform(st, uv_w, uv_h);
 
     configure_tev_mode(st, k->tex_mode == HW_TEX_ANY ? HW_TEX_FUSED : (GpuHwTexMode)k->tex_mode);
     apply_stencil_state(st, k->stencil_mode);
@@ -836,6 +895,7 @@ static void retire_synced_cells(GpuHwState *st, u64 cols, u32 rows) {
                                          (u16)GPU_HW_CELL_SIZE);
         }
     }
+    gpu_dirty_rebuild_summary(st);
 }
 
 /* --------------------------------------------------------------------------
@@ -898,6 +958,7 @@ static void sync_cells_around_rect(GpuHwState *st, u16 x, u16 y, u16 w, u16 h) {
         if (!readback_cell_rows(st, dirty_rows)) {
             /* No readback buffer: keep partial cells dirty, retire only fully covered ones */
             grid_clear_full_cells(st->gpu_dirty_rows, x, y, w, h);
+            gpu_dirty_rebuild_summary(st);
             return;
         }
         (void)gpu_morton_readback_cells(st->sys->gpu.vram, st->readback_buf, st->gpu_dirty_rows,
@@ -982,7 +1043,11 @@ static void hw_reset(void *self) {
     st->has_batch_key = false;
     st->vram_cleared_once = false;
     st->any_cpu_dirty = false;
+    st->has_disp_vblank = false;
+    st->skipped_prev_vb = false;
     memset(st->gpu_dirty_rows, 0, sizeof(st->gpu_dirty_rows));
+    st->gpu_dirty_cols_union = 0ULL;
+    st->gpu_dirty_rows_mask = 0u;
     memset(st->cpu_dirty_rows, 0, sizeof(st->cpu_dirty_rows));
     memset(st->cpu_dirty_tiles, 0, sizeof(st->cpu_dirty_tiles));
     memset(&st->cur_env, 0, sizeof(st->cur_env));
@@ -1023,8 +1088,18 @@ static void mark_gpu_bbox_clipped(GpuHwState *st, s32 bx0, s32 by0, s32 bx1, s32
     if (bx1 > (s32)sc_x1) bx1 = (s32)sc_x1;
     if (by1 > (s32)sc_y1) by1 = (s32)sc_y1;
     if (bx1 > bx0 && by1 > by0) {
-        grid_mark_rect(st->gpu_dirty_rows, (u16)bx0, (u16)by0,
-                       (u16)(bx1 - bx0), (u16)(by1 - by0));
+        u64 cols = 0ULL;
+        u32 rows = 0u;
+        gpu_vram_rect_cell_masks((u16)bx0, (u16)by0,
+                                 (u16)(bx1 - bx0), (u16)(by1 - by0),
+                                 &cols, &rows);
+        st->gpu_dirty_cols_union |= cols;
+        st->gpu_dirty_rows_mask |= rows;
+        while (rows != 0u) {
+            u32 r = (u32)__builtin_ctz(rows);
+            rows &= rows - 1u;
+            st->gpu_dirty_rows[r] |= cols;
+        }
     }
 }
 
@@ -1032,20 +1107,12 @@ static inline s16 clamp_s16(s32 v) {
     return (s16)(v < -32768 ? -32768 : (v > 32767 ? 32767 : v));
 }
 
-/* Round-to-nearest num / den (den != 0) */
-static inline s32 div_round_s32(s32 num, s32 den) {
-    if (den < 0) {
-        num = -num;
-        den = -den;
-    }
-    return (num >= 0) ? ((num + den / 2) / den) : -((-num + den / 2) / den);
-}
-
 /*
  * PS1 polygon UVs -> PICA200 1/16-texel vertex UVs for ONE triangle (a, b, c): +1/2 texel
  * (floor(u + 0.5) lookup) minus the 1/16-pixel sample offset (du/dx + du/dy) / 16, i.e.
  * 16 * u + 8 - (du/dx + du/dy) in fixed point. Returns false for zero-area triangles, which
- * the PS1 does not rasterize.
+ * the PS1 does not rasterize. Uses hardware VFPv2 reciprocal float division (all inputs stay
+ * exact within IEEE-754 float32's 24-bit mantissa).
  */
 static bool tri_uv_to_hw(const GpuVertex *const vtx[3], const s16 u_in[3], const s16 v_in[3],
                          s16 u_out[3], s16 v_out[3]) {
@@ -1060,8 +1127,19 @@ static bool tri_uv_to_hw(const GpuVertex *const vtx[3], const s16 u_in[3], const
     /* (du/dx + du/dy) * det  and  (dv/dx + dv/dy) * det */
     s32 nu = (dub * dcy - duc * dby) + (dbx * duc - dcx * dub);
     s32 nv = (dvb * dcy - dvc * dby) + (dbx * dvc - dcx * dvb);
-    s32 cu = HW_UV_HALF - div_round_s32(nu, det);
-    s32 cv = HW_UV_HALF - div_round_s32(nv, det);
+    s32 cu = HW_UV_HALF;
+    s32 cv = HW_UV_HALF;
+    if (nu != 0 || nv != 0) {
+        float inv_det = 1.0f / (float)det;
+        if (nu != 0) {
+            float q = (float)nu * inv_det;
+            cu -= (s32)(q >= 0.0f ? (q + 0.5f) : (q - 0.5f));
+        }
+        if (nv != 0) {
+            float q = (float)nv * inv_det;
+            cv -= (s32)(q >= 0.0f ? (q + 0.5f) : (q - 0.5f));
+        }
+    }
     for (u32 i = 0; i < 3u; ++i) {
         u_out[i] = clamp_s16(((s32)u_in[i] << HW_UV_SHIFT) + cu);
         v_out[i] = clamp_s16(((s32)v_in[i] << HW_UV_SHIFT) + cv);
@@ -1199,14 +1277,14 @@ static void hw_draw(void *self, const GpuPrim *p, const GpuDrawEnv *env_in) {
         u16 tp_y = (u16)(((p->texpage >> 4) & 0x01u) << 8);
         /* Clamped at X = 1023: tp_x = 960 8bpp must not wrap onto the framebuffer at X = 0 */
         u16 tp_w = gpu_texpage_coherence_width(tp_x, eff_depth);
-        if (grid_overlaps_rect(st->gpu_dirty_rows, tp_x, tp_y, tp_w, GPU_HW_TEXPAGE_DIM)) {
+        if (gpu_dirty_overlaps_rect(st, tp_x, tp_y, tp_w, GPU_HW_TEXPAGE_DIM)) {
             hw_sync_to_shadow(st, tp_x, tp_y, tp_w, GPU_HW_TEXPAGE_DIM);
         }
         if (eff_depth < 2u) {
             u16 cx = (u16)(((u32)p->clut & 0x3Fu) << 4);
             u16 cy = (u16)(((u32)p->clut >> 6) & 0x1FFu);
             u16 cw = (eff_depth == 0u) ? 16u : 256u;
-            if (grid_overlaps_rect(st->gpu_dirty_rows, cx, cy, cw, 1u)) {
+            if (gpu_dirty_overlaps_rect(st, cx, cy, cw, 1u)) {
                 hw_sync_to_shadow(st, cx, cy, cw, 1u);
             }
         }
@@ -1215,7 +1293,9 @@ static void hw_draw(void *self, const GpuPrim *p, const GpuDrawEnv *env_in) {
          * Open the frame BEFORE any texcache decode: begin_frame() waits for the previous
          * frame's GPU work, and cur_frame protects slots already referenced this frame.
          */
-        ensure_vram_pass_open(st);
+        if (!st->on_vram_rt) {
+            ensure_vram_pass_open(st);
+        }
         const GpuTexSlot *slot = gpu_texcache_lookup(&st->texcache, st->sys->gpu.vram,
                                                      p->texpage, p->tex_depth, p->clut,
                                                      &tw_key, &st->sys->stats, NULL);
@@ -1524,6 +1604,7 @@ static void hw_fill_rect(void *self, u16 x, u16 y, u16 w, u16 h, u32 bgr24) {
      * fill AND the GPU pixels around it, so a later whole-cell sync remains exact.
      */
     grid_clear_full_cells(st->gpu_dirty_rows, x, y, w, h);
+    gpu_dirty_rebuild_summary(st);
 }
 
 static void hw_vram_written(void *self, u16 x, u16 y, u16 w, u16 h) {
@@ -1552,8 +1633,8 @@ static void hw_vram_copy(void *self, u16 sx, u16 sy, u16 dx, u16 dy, u16 w, u16 
      * If PICA200 rendered into source or destination cells that shadow VRAM lacked,
      * sync those cells first and replay the masked copy on shadow VRAM.
      */
-    bool src_gpu = grid_overlaps_rect(st->gpu_dirty_rows, sx, sy, w, h);
-    bool dst_gpu = st->cur_env.check_mask && grid_overlaps_rect(st->gpu_dirty_rows, dx, dy, w, h);
+    bool src_gpu = gpu_dirty_overlaps_rect(st, sx, sy, w, h);
+    bool dst_gpu = st->cur_env.check_mask && gpu_dirty_overlaps_rect(st, dx, dy, w, h);
     if ((src_gpu || dst_gpu) && st->sys && st->sys->gpu.vram) {
         if (src_gpu) hw_sync_to_shadow(st, sx, sy, w, h);
         if (dst_gpu) hw_sync_to_shadow(st, dx, dy, w, h);
@@ -1656,6 +1737,8 @@ static bool hw_gpu_owned(void) {
 static void hw_abandon_frame(GpuHwState *st) {
     st->in_frame = false;
     st->on_vram_rt = false;
+    st->has_disp_vblank = false;
+    st->skipped_prev_vb = false;
     next_vtx_ring(st);
     st->has_batch_key = false;
 }
@@ -1693,6 +1776,14 @@ static void hw_present(void *self, const GpuDisplay *d) {
     flush_batch(st);
 
     bool skip_disp = should_skip_display(st);
+    u32 cur_vb = 0u;
+    if (!skip_disp && g_vblank_swap_guard) {
+        cur_vb = C3D_FrameCounter(0);
+        if (st->has_disp_vblank && cur_vb == st->last_disp_vblank && !st->skipped_prev_vb) {
+            skip_disp = true;
+            st->skipped_prev_vb = true;
+        }
+    }
     if (skip_disp) {
         submit_frame(st);
         next_vtx_ring(st);
@@ -1752,6 +1843,7 @@ static void hw_present(void *self, const GpuDisplay *d) {
                                       GPU_HW_VRAM_W * GPU_HW_VRAM_H * sizeof(u32));
                 C3D_TexSetFilter(&st->disp24_tex, filt, filt);
                 C3D_TexBind(0, &st->disp24_tex);
+                st->cur_tex = &st->disp24_tex;
                 set_uv_transform(st, GPU_HW_VRAM_W, GPU_HW_VRAM_H);
 
                 s16 u0 = 0, v0 = 0;
@@ -1776,6 +1868,7 @@ static void hw_present(void *self, const GpuDisplay *d) {
              */
             C3D_TexSetFilter(&st->vram_tex, filt, filt);
             C3D_TexBind(0, &st->vram_tex);
+            st->cur_tex = &st->vram_tex;
             set_uv_transform(st, GPU_HW_VRAM_W, GPU_HW_VRAM_H);
 
             s16 u0 = (s16)(vx << HW_UV_SHIFT), v0 = (s16)(vy << HW_UV_SHIFT);
@@ -1794,6 +1887,11 @@ static void hw_present(void *self, const GpuDisplay *d) {
         }
     }
 
+    if (g_vblank_swap_guard) {
+        st->last_disp_vblank = cur_vb;
+        st->has_disp_vblank = true;
+        st->skipped_prev_vb = false;
+    }
     submit_frame(st);
     next_vtx_ring(st);
     st->has_batch_key = false;

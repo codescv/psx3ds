@@ -1461,8 +1461,8 @@ static int test_chd_lru_hunk_cache(void) {
     u64 hits = 0u, misses = 0u;
     u32 slots = 0u;
     cd_chd_get_cache_stats(&img, &hits, &misses, &slots);
-    CHECK_TRUE(slots == 8u && hits == 0u && misses == 0u,
-               "8-slot hunk cache initialized & stats reset after region detect");
+    CHECK_TRUE(slots == 64u && hits == 0u && misses == 0u,
+               "64-slot hunk cache initialized & stats reset after region detect");
 
     /*
      * Sequential scan over 16 Track-1 + 25 Track-2 + 9 Track-3 + 20 Track-4 = 70
@@ -1492,44 +1492,52 @@ static int test_chd_lru_hunk_cache(void) {
         43u  /* hunk 5 (CHD frame 40) */
     };
     for (u32 i = 2u; i < 8u; i++) {
-        CHECK_TRUE(cd_image_read_sector(&img, k_hunk_lba[i], sec), "fill 8-slot cache");
+        CHECK_TRUE(cd_image_read_sector(&img, k_hunk_lba[i], sec), "fill 64-slot cache");
     }
 
     /* Warm pass across ALL sectors in those 8 cached hunks -> 100.0% cache hits (0 misses)! */
     cd_chd_reset_cache_stats(&img);
     for (u32 pass = 0u; pass < 2u; pass++) {
         for (u32 i = 0u; i < 8u; i++) {
-            CHECK_TRUE(cd_image_read_sector(&img, k_hunk_lba[7u - i], sec), "warm 8-slot read");
+            CHECK_TRUE(cd_image_read_sector(&img, k_hunk_lba[7u - i], sec), "warm 64-slot read");
         }
     }
     cd_chd_get_cache_stats(&img, &hits, &misses, &slots);
     CHECK_TRUE(misses == 0u && hits == 16u, "100% warm cache hit rate across 8 live hunks");
 
-    /*
-     * True LRU eviction check:
-     * Right now last access order ended with k_hunk_lba[0] (hunk 8 = MRU), while
-     * k_hunk_lba[7] (hunk 5, LBA 43) was touched earliest in the second pass (= LRU)!
-     * Touch hunk 5 (LBA 43) so hunk 4 (LBA 35) becomes the true LRU victim, then load
-     * a 9th distinct hunk (hunk 6, LBA 48): hunk 5 MUST stay cached, hunk 4 MUST be evicted!
-     */
-    CHECK_TRUE(cd_image_read_sector(&img, 43u, sec), "touch hunk 5 to promote out of LRU");
-    cd_chd_reset_cache_stats(&img);
-    CHECK_TRUE(cd_image_read_sector(&img, 48u, sec), "read 9th hunk (hunk 6) -> evicts hunk 4");
-    CHECK_TRUE(cd_image_read_sector(&img, 43u, sec), "hunk 5 remained resident");
-    cd_chd_get_cache_stats(&img, &hits, &misses, &slots);
-    CHECK_TRUE(misses == 1u && hits == 1u, "Hunk 5 survived LRU eviction");
-    CHECK_TRUE(cd_image_read_sector(&img, 35u, sec), "re-read evicted hunk 4 -> miss");
-    cd_chd_get_cache_stats(&img, &hits, &misses, &slots);
-    CHECK_TRUE(misses == 2u && hits == 1u, "True LRU victim (hunk 4) was evicted");
-
     cd_image_close(&img);
 
-    /* Verify O3DS small_mem = true selects 4-slot (~78 KB) LRU cache */
+    /* Verify O3DS small_mem = true selects 4-slot (~78 KB) LRU cache & exact LRU eviction */
     cd_image_init(&img);
     img.small_mem = true;
     CHECK_TRUE(cd_image_open(&img, TEST_CHD_MAIN_PATH) == PSX_OK, "open CHD in small_mem mode");
     cd_chd_get_cache_stats(&img, &hits, &misses, &slots);
     CHECK_TRUE(slots == 4u, "O3DS small_mem uses 4-slot LRU hunk cache");
+
+    static const u32 k_small_lba[4] = { 0u, 8u, 16u, 27u }; /* hunks 0, 1, 2, 3 */
+    for (u32 i = 0u; i < 4u; i++) {
+        CHECK_TRUE(cd_image_read_sector(&img, k_small_lba[i], sec), "fill 4-slot cache");
+    }
+    cd_chd_reset_cache_stats(&img);
+    for (u32 pass = 0u; pass < 2u; pass++) {
+        for (u32 i = 0u; i < 4u; i++) {
+            CHECK_TRUE(cd_image_read_sector(&img, k_small_lba[3u - i], sec), "warm 4-slot read");
+        }
+    }
+    cd_chd_get_cache_stats(&img, &hits, &misses, &slots);
+    CHECK_TRUE(misses == 0u && hits == 8u, "100% warm cache hit rate across 4 live hunks");
+
+    /* Touch hunk 3 (27) so hunk 2 (16) is true LRU; reading hunk 4 (35) must evict hunk 2 */
+    CHECK_TRUE(cd_image_read_sector(&img, 27u, sec), "touch hunk 3 to promote out of LRU");
+    cd_chd_reset_cache_stats(&img);
+    CHECK_TRUE(cd_image_read_sector(&img, 35u, sec), "read 5th hunk (hunk 4) -> evicts hunk 2");
+    CHECK_TRUE(cd_image_read_sector(&img, 27u, sec), "hunk 3 remained resident");
+    cd_chd_get_cache_stats(&img, &hits, &misses, &slots);
+    CHECK_TRUE(misses == 1u && hits == 1u, "Hunk 3 survived LRU eviction");
+    CHECK_TRUE(cd_image_read_sector(&img, 16u, sec), "re-read evicted hunk 2 -> miss");
+    cd_chd_get_cache_stats(&img, &hits, &misses, &slots);
+    CHECK_TRUE(misses == 2u && hits == 1u, "True LRU victim (hunk 2) was evicted");
+
     cd_image_close(&img);
     return 0;
 }
@@ -1748,8 +1756,8 @@ static int test_psx_cdrom_chd_integration(void) {
     u64 chd_hits = 0u, chd_misses = 0u;
     u32 chd_slots = 0u;
     cdrom_chd_cache_stats(&g_sys, &chd_hits, &chd_misses, &chd_slots);
-    CHECK_TRUE(chd_slots == 8u && chd_hits >= chd_misses * 5u,
-               "Core 2 readahead leveraged 8-slot decoded hunk cache across LZMA/Zstd/FLAC/Zlib");
+    CHECK_TRUE(chd_slots == 64u && chd_hits >= chd_misses * 5u,
+               "Core 2 readahead leveraged 64-slot decoded hunk cache across LZMA/Zstd/FLAC/Zlib");
 
     /* 4. Setloc(00:02:09 = LBA 9 in LZMA hunk 1) + SeekL + Setmode(0x80) + ReadN + DMA3 2048B */
     cd_push_param(0x00u);

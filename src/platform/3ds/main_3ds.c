@@ -8,6 +8,7 @@
 
 #include "plat_3ds_internal.h"
 #include "psx3ds/ctr_heap.h"
+#include "psx3ds/gpu_hw.h"
 
 /* Override libctru's weak 32 KiB default main-thread stack size with 256 KiB */
 PSX_USED u32 __stacksize__ = 256u * 1024u;
@@ -462,7 +463,7 @@ typedef struct CtrFramePacer {
     u32 step;
 } CtrFramePacer;
 
-#define CTR_PACE_CATCHUP_US 33334ULL
+#define CTR_PACE_CATCHUP_US 16667ULL
 
 static void pacer_reset(CtrFramePacer *p) {
     p->deadline_us = 0ULL;
@@ -624,6 +625,7 @@ int main(int argc, char **argv) {
     }
 
     /* Interactive 3DS Frontend */
+    gpu_hw_set_vblank_swap_guard(true);
     CtrUiState *ui = (CtrUiState *)calloc(1u, sizeof(*ui));
     PsxSystem  *sys = (PsxSystem *)calloc(1u, sizeof(*sys));
     if (!ui || !sys) {

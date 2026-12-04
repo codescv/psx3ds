@@ -269,5 +269,6 @@ const GpuTexSlot *gpu_texcache_lookup(GpuTexCache *tc, const u16 *vram,
  * Hardware Backend Entry Point (gpu_citro3d.c on 3DS, gpu_hw_stub.c on host)
  * -------------------------------------------------------------------------- */
 PsxResult gpu_hw_backend_create(PsxSystem *sys, const GpuBackend **be, void **self);
+void      gpu_hw_set_vblank_swap_guard(bool enable);
 
 #endif /* PSX3DS_GPU_HW_H */
