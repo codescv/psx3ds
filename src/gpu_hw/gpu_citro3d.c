@@ -2,6 +2,7 @@
 #include <citro3d.h>
 
 #include "psx3ds/gpu_hw.h"
+#include "psx3ds/platform.h"
 #include "psx3ds/system.h"
 #include "psx_gpu_shbin.h"
 
@@ -222,7 +223,11 @@ static void configure_common_pipeline(GpuHwState *st) {
  * textures are free to be rewritten.
  */
 static void begin_frame(GpuHwState *st, u8 flags) {
+    u64 t0 = st->sys ? plat_time_us() : 0ULL;
     C3D_FrameBegin(flags);
+    if (st->sys) {
+        st->sys->stats.us_gpu_begin += (u32)(plat_time_us() - t0);
+    }
     st->in_frame = true;
     st->on_vram_rt = false;
     st->upload_tex_used_in_frame = false;
@@ -249,8 +254,12 @@ static void flush_vtx_dcache(GpuHwState *st) {
 /* Submit the open frame (if any) to the PICA200 */
 static void submit_frame(GpuHwState *st) {
     if (st->in_frame) {
+        u64 t0 = st->sys ? plat_time_us() : 0ULL;
         flush_vtx_dcache(st);
         C3D_FrameEnd(0);
+        if (st->sys) {
+            st->sys->stats.us_gpu_sub += (u32)(plat_time_us() - t0);
+        }
         st->in_frame = false;
         st->on_vram_rt = false;
     }
@@ -559,12 +568,16 @@ static GpuHwVertex *alloc_batch_verts(GpuHwState *st, const GpuHwBatchKey *key, 
         if (a->sc_x0 != key->sc_x0 || a->sc_y0 != key->sc_y0 ||
             a->sc_x1 != key->sc_x1 || a->sc_y1 != key->sc_y1) {
             st->brk_scissor++;
+            if (st->sys) st->sys->stats.gpu_brk_scissor++;
         } else if (a->alpha_mode != key->alpha_mode) {
             st->brk_alpha++;
+            if (st->sys) st->sys->stats.gpu_brk_alpha++;
         } else if (a->abr != key->abr) {
             st->brk_abr++;
+            if (st->sys) st->sys->stats.gpu_brk_abr++;
         } else if (a->tex_slot != key->tex_slot) {
             st->brk_slot++;
+            if (st->sys) st->sys->stats.gpu_brk_slot++;
         } else {
             st->brk_other++;
         }
@@ -646,6 +659,7 @@ static void flush_cpu_dirty_if_needed(GpuHwState *st, u16 rx, u16 ry, u16 rw, u1
         begin_frame(st, 0);
     } else if (st->upload_tex_used_in_frame) {
         st->n_stall++;
+        if (st->sys) st->sys->stats.gpu_stalls++;
         restart_frame_and_wait(st);
     }
 
@@ -1182,6 +1196,7 @@ static void hw_draw(void *self, const GpuPrim *p, const GpuDrawEnv *env_in) {
         if (slot == NULL && st->texcache.stalled) {
             /* Every active slot is sampled by unsubmitted draws: submit, wait, retry */
             st->n_stall++;
+            if (st->sys) st->sys->stats.gpu_stalls++;
             flush_batch(st);
             restart_frame_and_wait(st);
             slot = gpu_texcache_lookup(&st->texcache, st->sys->gpu.vram,
@@ -1628,6 +1643,7 @@ static void hw_present(void *self, const GpuDisplay *d) {
         hw_abandon_frame(st);
         return;
     }
+    u64 t_pres0 = st->sys ? plat_time_us() : 0ULL;
     ++st->n_presents;
 #if defined(GPU_HW_DIAG_FILE)
     if ((st->n_presents % 60u) == 0u) {
@@ -1655,6 +1671,11 @@ static void hw_present(void *self, const GpuDisplay *d) {
         submit_frame(st);
         next_vtx_ring(st);
         st->has_batch_key = false;
+        if (st->sys) {
+            u32 dt = (u32)(plat_time_us() - t_pres0);
+            st->sys->stats.us_present += dt;
+            st->sys->stats.us_gpu += dt;
+        }
         return;
     }
 
@@ -1750,6 +1771,11 @@ static void hw_present(void *self, const GpuDisplay *d) {
     submit_frame(st);
     next_vtx_ring(st);
     st->has_batch_key = false;
+    if (st->sys) {
+        u32 dt = (u32)(plat_time_us() - t_pres0);
+        st->sys->stats.us_present += dt;
+        st->sys->stats.us_gpu += dt;
+    }
 }
 
 static void log_batch_diagnostics(const GpuHwState *st) {

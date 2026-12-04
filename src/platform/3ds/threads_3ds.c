@@ -209,7 +209,7 @@ static void spu_core1_worker(void *arg) {
             continue;
         }
         if (sys && !__atomic_load_n(&sys->quit, __ATOMIC_ACQUIRE)) {
-            ctr_audio_render_core1(sys);
+            ctr_audio_render_worker(sys);
         }
         plat_sleep_us(500u);
     }

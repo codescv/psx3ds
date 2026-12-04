@@ -1,4 +1,5 @@
 #include "arm_emit.h"
+#include "psx3ds/platform.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -2069,6 +2070,7 @@ PSX_USED void *jit_compile_at_pc(PsxCpu *cpu) {
         }
     }
 
+    u64 t0 = plat_time_us();
     u32 budget = JIT_EAGER_BUDGET;
     JitBlock *b = jit_compile_internal(sys, pc, 0u, &budget);
     /*
@@ -2077,6 +2079,7 @@ PSX_USED void *jit_compile_at_pc(PsxCpu *cpu) {
      * through tab_ram/tab_bios and may be dispatched later.
      */
     jit_publish_icache(j);
+    sys->stats.us_jit_compile += (u32)(plat_time_us() - t0);
     if (!b) {
         return (void *)jit_exit_step_one;
     }

@@ -503,8 +503,12 @@ static u32 pacer_wait(CtrFramePacer *p, PsxSystem *sys, bool pal) {
             if (slice > CTR_PACE_AUDIO_SLICE_US) {
                 slice = CTR_PACE_AUDIO_SLICE_US;
             }
+            u64 ts0 = plat_time_us();
             plat_sleep_us((u32)slice);
             now_us = plat_time_us();
+            if (sys) {
+                sys->stats.us_sleep += (u32)(now_us - ts0);
+            }
             if (now_us < wake_us) {
                 ctr_audio_step_core1(sys);
                 now_us = plat_time_us();
@@ -581,6 +585,7 @@ static PsxResult boot_game_into_system(PsxSystem *sys, CtrUiState *ui, CtrHwInfo
     ui->game_loaded = true;
     ui->active_tab = 1u;
     ctr_ui_reset_frame_stats(ui);
+    ctr_telemetry_on_boot(sys, hw, boot_path);
     return PSX_OK;
 }
 
@@ -631,6 +636,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    ctr_telemetry_init(&hw);
     ctr_ui_init(ui);
     plat_log("[main_3ds] BIOS: %s (%s), %u ROM(s) found; log: sdmc:/psx3ds/psx3ds.log\n",
              ui->bios_badge, ui->bios_path, (unsigned)ui->rom_count);
@@ -767,10 +773,14 @@ int main(int argc, char **argv) {
                 ui_input = true;
             }
             if (ui_input) {
+                u64 tu0 = plat_time_us();
                 ctr_ui_render(ui, sys, &hw);
+                sys->stats.us_ui += (u32)(plat_time_us() - tu0);
             }
             u32 paced_us = pacer_wait(&pacer, sys, sys->gpu.disp.pal != 0u);
+            sys->stats.us_paced = paced_us;
             ctr_ui_record_frame_time(ui, paced_us, sys->stats.us_cpu, sys->stats.us_gpu);
+            ctr_telemetry_frame(sys, &hw);
         } else {
             pacer_reset(&pacer);
             ctr_ui_render(ui, ui->game_loaded ? sys : NULL, &hw);
@@ -784,6 +794,7 @@ int main(int argc, char **argv) {
     }
     free(sys);
     free(ui);
+    ctr_telemetry_shutdown();
     ctr_audio_shutdown();
     romfsExit();
     C3D_Fini();

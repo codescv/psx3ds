@@ -52,6 +52,26 @@ typedef struct PsxStats {
     u32 us_present;
     u32 us_events;
     u32 us_frame;
+
+    /* Fine-grained per-frame telemetry (host + 3DS) */
+    u32 us_gpu_begin;
+    u32 us_gpu_dma;
+    u32 us_gpu_tex;
+    u32 us_gpu_sub;
+    u32 us_jit_compile;
+    u32 us_audio_pump;
+    u32 us_audio_sync;
+    u32 us_ui;
+    u32 us_paced;
+    u32 us_sleep;
+
+    u32 gpu_brk_slot;
+    u32 gpu_brk_alpha;
+    u32 gpu_brk_abr;
+    u32 gpu_brk_scissor;
+    u32 gpu_stalls;
+    u32 audio_sync_drains;
+    u32 audio_rearms;
 } PsxStats;
 
 void psx_stats_reset(PsxStats *s);

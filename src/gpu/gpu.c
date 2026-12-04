@@ -3,6 +3,7 @@
 #include "psx3ds/bus.h"
 #include "psx3ds/gpu_hw.h"
 #include "psx3ds/irq.h"
+#include "psx3ds/platform.h"
 #include "psx3ds/scheduler.h"
 #include "psx3ds/state.h"
 #include "psx3ds/timers.h"
@@ -815,9 +816,13 @@ void gpu_dma_write_words(PsxSystem *sys, const u32 *src, u32 n) {
     if (!sys || !src) {
         return;
     }
+    u64 t0 = plat_time_us();
     for (u32 i = 0u; i < n; i++) {
         gpu_gp0_write(sys, src[i]);
     }
+    u32 dt = (u32)(plat_time_us() - t0);
+    sys->stats.us_gpu_dma += dt;
+    sys->stats.us_gpu += dt;
 }
 
 u32 gpu_read(PsxSystem *sys) {

@@ -81,6 +81,25 @@ void psx_stats_accumulate(PsxStats *accum, const PsxStats *frame_stats) {
     accum->us_present += frame_stats->us_present;
     accum->us_events  += frame_stats->us_events;
     accum->us_frame   += frame_stats->us_frame;
+
+    accum->us_gpu_begin   += frame_stats->us_gpu_begin;
+    accum->us_gpu_dma     += frame_stats->us_gpu_dma;
+    accum->us_gpu_tex     += frame_stats->us_gpu_tex;
+    accum->us_gpu_sub     += frame_stats->us_gpu_sub;
+    accum->us_jit_compile += frame_stats->us_jit_compile;
+    accum->us_audio_pump  += frame_stats->us_audio_pump;
+    accum->us_audio_sync  += frame_stats->us_audio_sync;
+    accum->us_ui          += frame_stats->us_ui;
+    accum->us_paced       += frame_stats->us_paced;
+    accum->us_sleep       += frame_stats->us_sleep;
+
+    accum->gpu_brk_slot      += frame_stats->gpu_brk_slot;
+    accum->gpu_brk_alpha     += frame_stats->gpu_brk_alpha;
+    accum->gpu_brk_abr       += frame_stats->gpu_brk_abr;
+    accum->gpu_brk_scissor   += frame_stats->gpu_brk_scissor;
+    accum->gpu_stalls        += frame_stats->gpu_stalls;
+    accum->audio_sync_drains += frame_stats->audio_sync_drains;
+    accum->audio_rearms      += frame_stats->audio_rearms;
 }
 
 static const char *cpu_engine_str(u32 mode) {

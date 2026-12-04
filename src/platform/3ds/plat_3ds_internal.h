@@ -80,14 +80,37 @@ void ctr_threads_start_workers(PsxSystem *sys, CtrHwInfo *hw);
 void ctr_threads_stop_workers(PsxSystem *sys, CtrHwInfo *hw);
 
 /* audio_ndsp.c */
+typedef struct CtrAudioTelemetry {
+    u32  wb_active;
+    u32  total_queued;
+    u32  out_queued;
+    u32  cmd_backlog;
+    u32  xa_queued;
+    u32  ndsp_rate_hz;
+    int  rate_mode;
+    bool playing;
+    u32  worker_render_us; /* delta µs since last poll, reset on read */
+    u32  worker_chunks;    /* delta chunks since last poll, reset on read */
+} CtrAudioTelemetry;
+
 bool ctr_audio_init(PsxSystem *sys);
 void ctr_audio_bind_system(PsxSystem *sys);
-void ctr_audio_render_core1(PsxSystem *sys); /* Core 1: SPU render only, never NDSP */
+void ctr_audio_render_core1(PsxSystem *sys); /* Core 1/0: SPU render only, never NDSP */
+void ctr_audio_render_worker(PsxSystem *sys); /* Worker thread wrapper with render timing */
 void ctr_audio_step_core1(PsxSystem *sys);   /* Core 0: NDSP wavebuf pump (+ render fallback) */
 void ctr_audio_pump_core0(PsxSystem *sys);   /* alias of ctr_audio_step_core1 */
 void ctr_audio_get_diag(u32 *out_wb_submitted, u32 *out_wb_active, u32 *out_pcm_peak);
+void ctr_audio_get_telemetry(const PsxSystem *sys, CtrAudioTelemetry *out);
 void ctr_audio_shutdown(void);
 u32  ctr_audio_queued_frames(void);
+
+/* telemetry_3ds.c */
+bool ctr_telemetry_init(const CtrHwInfo *hw);
+void ctr_telemetry_shutdown(void);
+bool ctr_telemetry_active(void);
+void ctr_telemetry_on_boot(const PsxSystem *sys, const CtrHwInfo *hw, const char *game_path);
+void ctr_telemetry_frame(const PsxSystem *sys, const CtrHwInfo *hw);
+void ctr_telemetry_send_log(const char *line, u32 len);
 
 /* plat_3ds.c */
 void      ctr_input_set_touch_buttons(u16 active_high_mask);

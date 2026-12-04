@@ -228,6 +228,7 @@ if(PSX3DS_IS_3DS)
         src/platform/3ds/ui_bottom.c
         src/platform/3ds/font8x8.c
         src/platform/3ds/threads_3ds.c
+        src/platform/3ds/telemetry_3ds.c
     )
 else()
     list(APPEND PSX3DS_CORE_SRCS

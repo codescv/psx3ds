@@ -89,6 +89,8 @@ static bool        g_stream_active = false; /* game audio is (re)started in NDSP
 static u64         g_last_wb_progress_us = 0ULL;
 static alignas(32) u32 g_render_lock = 0u; /* Core 1 render vs Core 0 fallback (trylock) */
 static alignas(32) u32 g_pump_lock = 0u;   /* re-entrancy guard for the Core 0 pump */
+static alignas(32) u32 g_worker_render_us = 0u;
+static alignas(32) u32 g_worker_chunks = 0u;
 static s16         g_stretch[(CTR_NDSP_BUF_FRAMES + CTR_SPU_DRIFT_MAX) * 2u];
 static float       g_ndsp_rate = CTR_NDSP_RATE_NTSC; /* last rate sent to ndspChnSetRate */
 static int         g_rate_mode = 0; /* -1 SLOW, 0 BASE, +1 FAST (hysteresis state) */
@@ -197,6 +199,8 @@ void ctr_audio_bind_system(PsxSystem *sys) {
     g_pcm_peak = 0u;
     g_logged_first_audio = false;
     g_last_wb_progress_us = 0ULL;
+    __atomic_store_n(&g_worker_render_us, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_worker_chunks, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_bound_sys, sys, __ATOMIC_RELEASE);
     plat_log("[audio_ndsp] channel reset for game boot (ndsp=%d)\n", (int)g_ndsp_ready);
 }
@@ -306,16 +310,21 @@ static u32 resample_into(s16 *dst, u32 n_dst, const s16 *src, u32 n_src) {
  * picker), in short lock holds, until ~4 NDSP buffers are queued — or keep going while
  * Core 0's command ring is backing up. Never touches NDSP, g_wbufs or the DSP cache.
  */
-void ctr_audio_render_core1(PsxSystem *sys) {
+static void audio_render_core1_impl(PsxSystem *sys, bool count_worker) {
     if (!sys) {
         sys = __atomic_load_n(&g_bound_sys, __ATOMIC_ACQUIRE);
     }
     if (!sys || !sys->spu.async_mode || sys->spu.irq_enabled) {
         return;
     }
+    if (count_worker && spu_cmd_backlog(sys) == 0u) {
+        return; /* skip timing overhead on idle 500 us wakeups */
+    }
     if (__atomic_exchange_n(&g_render_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
         return; /* the other core is rendering right now */
     }
+    u64 t0 = count_worker ? plat_time_us() : 0ULL;
+    u32 rendered_chunks = 0u;
     for (u32 chunk = 0u; chunk < CTR_SPU_MAX_CHUNKS; chunk++) {
         u32 backlog = spu_cmd_backlog(sys);
         if (backlog == 0u) {
@@ -328,8 +337,22 @@ void ctr_audio_render_core1(PsxSystem *sys) {
             spu_cmd_backlog(sys) == backlog) {
             break; /* Core 0 holds the SPU render lock: retry next step */
         }
+        rendered_chunks++;
+    }
+    if (count_worker && rendered_chunks > 0u) {
+        u32 dt = (u32)(plat_time_us() - t0);
+        __atomic_fetch_add(&g_worker_render_us, dt, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_worker_chunks, rendered_chunks, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&g_render_lock, 0u, __ATOMIC_RELEASE);
+}
+
+void ctr_audio_render_core1(PsxSystem *sys) {
+    audio_render_core1_impl(sys, false);
+}
+
+void ctr_audio_render_worker(PsxSystem *sys) {
+    audio_render_core1_impl(sys, true);
 }
 
 static void reset_wavebufs_for_restart(void) {
@@ -345,7 +368,7 @@ static void reset_wavebufs_for_restart(void) {
  * Frames queued in NDSP (submitted, not yet played) + frames ready in the SPU rings.
  * ndspChnGetSamplePos() is the play position inside the wavebuf currently playing.
  */
-static u32 total_queued_frames(PsxSystem *sys, u32 active_wbufs) {
+static u32 total_queued_frames(const PsxSystem *sys, u32 active_wbufs) {
     u32 q = active_wbufs * CTR_NDSP_BUF_FRAMES;
     if (active_wbufs > 0u) {
         u32 pos = ndspChnGetSamplePos(CTR_NDSP_CH);
@@ -402,10 +425,16 @@ static void audio_pump_locked(PsxSystem *sys) {
              * SPU lock if Core 1 is mid-chunk) before deciding whether a full wavebuf is
              * available — a trylock miss used to leave part of the frame in cmd_ring.
              */
+            u64 ts = plat_time_us();
             spu_drain_all_cmds_sync(sys);
+            sys->stats.us_audio_sync += (u32)(plat_time_us() - ts);
+            sys->stats.audio_sync_drains++;
         } else if (spu_cmd_backlog(sys) >= CTR_SPU_PRESSURE_CMDS) {
             /* Core 0 fallback render in case Core 1 is throttled by the SysCore quota */
+            u64 ts = plat_time_us();
             ctr_audio_render_core1(sys);
+            sys->stats.us_audio_sync += (u32)(plat_time_us() - ts);
+            sys->stats.audio_sync_drains++;
         }
     }
 
@@ -435,6 +464,9 @@ static void audio_pump_locked(PsxSystem *sys) {
             return;
         }
         reset_wavebufs_for_restart();
+        if (sys) {
+            sys->stats.audio_rearms++;
+        }
         g_stream_active = true;
         g_last_wb_progress_us = now_us;
     } else {
@@ -449,6 +481,7 @@ static void audio_pump_locked(PsxSystem *sys) {
             active_wbufs = 0u;
             if (sys) {
                 __atomic_fetch_add(&sys->stats.spu_underruns, 1u, __ATOMIC_RELAXED);
+                sys->stats.audio_rearms++;
             }
             if (queued_frames_for(sys) < CTR_NDSP_PRIME_FRAMES) {
                 g_wb_active = 0u;
@@ -537,8 +570,41 @@ void ctr_audio_step_core1(PsxSystem *sys) {
     if (!sys) {
         sys = __atomic_load_n(&g_bound_sys, __ATOMIC_ACQUIRE);
     }
+    u64 t0 = sys ? plat_time_us() : 0ULL;
     audio_pump_locked(sys);
+    if (sys) {
+        sys->stats.us_audio_pump += (u32)(plat_time_us() - t0);
+    }
     __atomic_store_n(&g_pump_lock, 0u, __ATOMIC_RELEASE);
+}
+
+void ctr_audio_get_telemetry(const PsxSystem *sys, CtrAudioTelemetry *out) {
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    u32 active_wbufs = 0u;
+    if (g_ndsp_ready) {
+        for (u32 k = 0u; k < CTR_NDSP_BUF_COUNT; k++) {
+            if (g_wbufs[k].status == NDSP_WBUF_PLAYING || g_wbufs[k].status == NDSP_WBUF_QUEUED) {
+                active_wbufs++;
+            }
+        }
+        out->playing = ndspChnIsPlaying(CTR_NDSP_CH);
+    }
+    out->wb_active    = active_wbufs;
+    out->total_queued = total_queued_frames(sys, active_wbufs);
+    out->out_queued   = spu_out_queued(sys);
+    out->cmd_backlog  = sys ? spu_cmd_backlog(sys) : 0u;
+    if (sys) {
+        u32 xw = __atomic_load_n(&sys->spu.xa_w, __ATOMIC_ACQUIRE);
+        u32 xr = __atomic_load_n(&sys->spu.xa_r, __ATOMIC_ACQUIRE);
+        out->xa_queued = xw - xr;
+    }
+    out->ndsp_rate_hz     = (u32)(g_ndsp_rate + 0.5f);
+    out->rate_mode        = g_rate_mode;
+    out->worker_render_us = __atomic_exchange_n(&g_worker_render_us, 0u, __ATOMIC_RELAXED);
+    out->worker_chunks    = __atomic_exchange_n(&g_worker_chunks, 0u, __ATOMIC_RELAXED);
 }
 
 void ctr_audio_pump_core0(PsxSystem *sys) {

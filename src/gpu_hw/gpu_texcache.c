@@ -1,4 +1,5 @@
 #include "psx3ds/gpu_hw.h"
+#include "psx3ds/platform.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -494,6 +495,7 @@ const GpuTexSlot *gpu_texcache_lookup(GpuTexCache *tc, const u16 *vram,
         }
     }
 
+    u64 t_tex0 = stats ? plat_time_us() : 0ULL;
     GpuTexAlphaClass acls = GPU_TEX_ALPHA_ALL_OPAQUE;
     if (eff_depth == 0u) {
         bool want8 = want8_hint;
@@ -564,6 +566,9 @@ const GpuTexSlot *gpu_texcache_lookup(GpuTexCache *tc, const u16 *vram,
     /* Only flush D-cache on newly decoded/uploaded texture buffers! */
     GSPGPU_FlushDataCache(victim->pixels, victim->pixel_bytes);
 #endif
+    if (stats) {
+        stats->us_gpu_tex += (u32)(plat_time_us() - t_tex0);
+    }
 
     u16 tp_w_words = gpu_texpage_coherence_width(tp_x, eff_depth);
     gpu_vram_rect_cell_masks(tp_x, tp_y, tp_w_words, GPU_HW_TEXPAGE_DIM,

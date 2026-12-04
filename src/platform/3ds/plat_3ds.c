@@ -499,6 +499,7 @@ void plat_log(const char *fmt, ...) {
         u32 len = (u32)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1);
         svcOutputDebugString(buf, (s32)len);
         log_emit_text(buf, len);
+        ctr_telemetry_send_log(buf, len);
     }
 }
 
