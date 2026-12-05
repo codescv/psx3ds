@@ -1,4 +1,4 @@
-# psx3ds — A PlayStation 1 emulator for Nintendo 3DS, tuned for ARM11 (`v0.2.8`)
+# psx3ds — A PlayStation 1 emulator for Nintendo 3DS, tuned for ARM11 (`v0.2.9`)
 
 psx3ds is a PlayStation 1 (PSX) emulator for the Nintendo 3DS, written in C11 and ARMv6K
 assembly. It is designed around the 3DS ARM11 MPCore CPU (ARMv6K + VFPv2, **no NEON, no ARMv7**)
@@ -187,11 +187,11 @@ Useful `psx3ds-cli` options (run `psx3ds-cli --help` for all of them):
 
 ### Installation (CIA via FBI or 3DSX via Homebrew Launcher)
 
-Grab the latest release bundle (`psx3ds-v0.2.8-3ds.zip` or standalone `psx3ds.cia` / `psx3ds.3dsx`)
+Grab the latest release bundle (`psx3ds-v0.2.9-3ds.zip` or standalone `psx3ds.cia` / `psx3ds.3dsx`)
 from [**GitHub Releases**](https://github.com/codescv/psx3ds/releases):
 
 * **Option A — Installable `.cia` (Recommended on Luma3DS, New 3DS & Old 3DS):**
-  1. Copy `psx3ds.cia` to `sdmc:/cia/psx3ds.cia` (or extract `psx3ds-v0.2.8-3ds.zip` to the root
+  1. Copy `psx3ds.cia` to `sdmc:/cia/psx3ds.cia` (or extract `psx3ds-v0.2.9-3ds.zip` to the root
      of your SD card).
   2. Open **FBI** → `SD` → `cia` → `psx3ds.cia` → **Install and delete CIA**, then launch
      **PSX3DS** from the 3DS Home Menu.
@@ -277,6 +277,14 @@ The emulator creates the `psx3ds/` directories on first launch.
 > buffer 16 KiB aligned so it shares VIPT cache colours with the 1 MiB-aligned RX mirror, (3) pads
 > every block to a 32-byte cache line, and (4) saves `SP` in `jit_enter` (`PsxCpu.jit_saved_sp`,
 > offset `0x270`) and restores it in every `jit_exit*` path before `pop {r4-r12, pc}`.
+
+> [!NOTE]
+> **`v0.2.9` optimizations (8 telemetry-driven rounds: locked 60 FPS, stutter-free audio, zero flicker):**
+> - **Looping NDSP DMA audio with pitch-preserving DRC:** continuous looping NDSP DMA ring (`100 ms` cushion) with dynamic rate control clamped to `>= 0.96x` (no pitch sag), eliminating audio GSPGPU IPC overhead and SD-card log `fflush` stalls (`32 KiB` log buffer).
+> - **ARM11 JIT & inline GTE speedups:** inline `UNR` division inside `RTPS`/`RTPT` with collapsed intermediate `MAC`/`IR` stores and `SZ`/`SXY` FIFO shifts, per-op narrowed GTE register clobber masks, load-delay elision, CPSR branch flag forwarding, 2-load & Timer 1 HBlank-spin idle skip, and fast MMIO/DMA/Timer 1 paths.
+> - **PICA200 GPU, MDEC FMV & display stability:** steady-state direct `gpuCmdBuf` submission, compact `GpuTexSlot` with out-of-line tile masks, integer `<2.5x` UV minification fast path (zero VFP in `hw_draw`), zero-copy GPU DMA, bulk `GP0_IMG_LOAD` & tile-order 24bpp swizzle, VBlank swap flicker guard, and fix for an $O(N^2)$ MDEC FMV stall.
+> - **Multi-core & opt-in telemetry:** Core 2 / 64-slot CHD readahead, throttled bottom-screen UI redraws, and opt-in non-blocking UDP performance telemetry (`sdmc:/psx3ds/telemetry.cfg` + `tools/telemetry_recv.py`).
+> - **Real New 3DS verification (*Winning Eleven 4*):** `59.85 fps` average (`60.00` median) over `12,840` frames (`238.7 s`), and `59.93 fps` average (`0` audio underruns, `11.8 ms` mean / `15.0 ms` max frame time) across 62 heavy 3D close-up/replay windows (`15k–25k` prims/30f).
 
 > [!NOTE]
 > **`v0.2.8` fixes (real New 3DS: smooth video but choppy sound, `画面流畅, 声音卡顿`):**
