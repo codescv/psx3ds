@@ -82,6 +82,26 @@ static u32  g_pcm_peak = 0u;
 static bool g_logged_first_audio = false;
 static u32  g_und_log_count = 0u;
 
+/* Sleep / restore / DSP cancel hooks and playback stall watchdog (Core 0 only) */
+static aptHookCookie g_audio_apt_cookie;
+static bool          g_audio_apt_hooked = false;
+static dspHookCookie g_audio_dsp_cookie;
+static bool          g_audio_dsp_hooked = false;
+
+static volatile u32 g_apt_suspended   = 0u;
+static volatile u32 g_dsp_sleeping    = 0u;
+static volatile u32 g_dsp_wake_seen   = 0u;
+static volatile u32 g_dsp_cancel_seen = 0u;
+static volatile u32 g_dsp_wake_ms     = 0u;
+static volatile u32 g_resume_pending  = 0u;
+static volatile u32 g_reinit_pending  = 0u;
+
+static u32 g_wd_last_pos    = 0u;
+static u32 g_wd_last_fc     = 0u;
+static u64 g_wd_last_us     = 0ULL;
+static u32 g_wd_stall_polls = 0u;
+static u32 g_wd_rearm_tries = 0u;
+
 /* Lock-free SPSC staging ring for sync plat_audio_push() */
 static s16             g_push_ring[CTR_NDSP_RING_FRAMES * 2u];
 static alignas(32) u32 g_push_w = 0u;
@@ -163,6 +183,49 @@ static void write_fade_tail(u32 pos_frame) {
     }
 }
 
+/* Lock-free hooks: may run from apt/dsp callbacks; never call ndsp/DSP/plat_log here. */
+static void audio_dsp_hook(DSP_HookType hook) {
+    switch (hook) {
+        case DSPHOOK_ONSLEEP:
+            __atomic_store_n(&g_dsp_wake_seen, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_dsp_sleeping, 1u, __ATOMIC_RELEASE);
+            break;
+        case DSPHOOK_ONWAKEUP:
+            __atomic_store_n(&g_dsp_wake_ms, (u32)(plat_time_us() / 1000ULL), __ATOMIC_RELEASE);
+            __atomic_store_n(&g_resume_pending, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_dsp_wake_seen, 1u, __ATOMIC_RELEASE);
+            break;
+        case DSPHOOK_ONCANCEL:
+            __atomic_store_n(&g_dsp_wake_ms, (u32)(plat_time_us() / 1000ULL), __ATOMIC_RELEASE);
+            __atomic_store_n(&g_reinit_pending, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_resume_pending, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_dsp_cancel_seen, 1u, __ATOMIC_RELEASE);
+            break;
+        default:
+            break;
+    }
+}
+
+static void audio_apt_hook(APT_HookType hook, void *param) {
+    (void)param;
+    switch (hook) {
+        case APTHOOK_ONSUSPEND:
+        case APTHOOK_ONSLEEP:
+        case APTHOOK_ONEXIT:
+            __atomic_store_n(&g_apt_suspended, 1u, __ATOMIC_RELEASE);
+            break;
+        case APTHOOK_ONRESTORE:
+        case APTHOOK_ONWAKEUP:
+            __atomic_store_n(&g_dsp_sleeping, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_dsp_wake_seen, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_resume_pending, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_apt_suspended, 0u, __ATOMIC_RELEASE);
+            break;
+        default:
+            break;
+    }
+}
+
 /*
  * Reset NDSP channel 0 and prepare the single looping circular DMA wavebuf (not yet queued
  * until initial prime frames arrive). Core 0 only.
@@ -202,6 +265,46 @@ static void configure_ndsp_channel_locked(void) {
     g_underrun_latched = false;
     g_need_fade_in = true;
     g_last_rate_us = 0ULL;
+    g_wd_last_pos = 0u;
+    g_wd_last_fc = ndspGetFrameCount();
+    g_wd_last_us = plat_time_us();
+    g_wd_stall_polls = 0u;
+}
+
+static bool reinit_ndsp_locked(void) {
+    if (g_audio_dsp_hooked) {
+        dspUnhook(&g_audio_dsp_cookie);
+        g_audio_dsp_hooked = false;
+    }
+    if (g_ndsp_ready) {
+        ndspChnWaveBufClear(CTR_NDSP_CH);
+        ndspChnReset(CTR_NDSP_CH);
+        ndspExit();
+        g_ndsp_ready = false;
+    }
+
+    Result rc = ndspInit();
+    if (R_FAILED(rc)) {
+        plat_log("[audio_ndsp] reinit ndspInit failed (0x%08X)\n", (unsigned)rc);
+        g_ndsp_ready = false;
+        g_stream_active = false;
+        return false;
+    }
+
+    g_ndsp_ready = true;
+    dspHook(&g_audio_dsp_cookie, audio_dsp_hook);
+    g_audio_dsp_hooked = true;
+
+    __atomic_store_n(&g_dsp_cancel_seen, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_reinit_pending, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_resume_pending, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dsp_sleeping, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dsp_wake_seen, 0u, __ATOMIC_RELEASE);
+
+    configure_ndsp_channel_locked();
+    g_wd_rearm_tries = 0u;
+    plat_log("[audio_ndsp] full NDSP reinit ok (fc=%u)\n", (unsigned)ndspGetFrameCount());
+    return true;
 }
 
 bool ctr_audio_init(PsxSystem *sys) {
@@ -230,6 +333,21 @@ bool ctr_audio_init(PsxSystem *sys) {
 
     configure_ndsp_channel_locked();
     g_ndsp_ready = true;
+    __atomic_store_n(&g_apt_suspended, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dsp_sleeping, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dsp_wake_seen, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dsp_cancel_seen, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dsp_wake_ms, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_resume_pending, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_reinit_pending, 0u, __ATOMIC_RELEASE);
+    if (!g_audio_dsp_hooked) {
+        dspHook(&g_audio_dsp_cookie, audio_dsp_hook);
+        g_audio_dsp_hooked = true;
+    }
+    if (!g_audio_apt_hooked) {
+        aptHook(&g_audio_apt_cookie, audio_apt_hook, NULL);
+        g_audio_apt_hooked = true;
+    }
     plat_log("[audio_ndsp] initialized %uHz stereo PCM16 (loop DMA %u frames)\n",
              (unsigned)CTR_NDSP_RATE_NTSC, (unsigned)CTR_NDSP_DMA_FRAMES);
     return true;
@@ -254,6 +372,12 @@ void ctr_audio_bind_system(PsxSystem *sys) {
     g_pcm_peak = 0u;
     g_logged_first_audio = false;
     g_und_log_count = 0u;
+    g_wd_last_pos = 0u;
+    g_wd_last_fc = 0u;
+    g_wd_last_us = 0ULL;
+    g_wd_stall_polls = 0u;
+    g_wd_rearm_tries = 0u;
+    __atomic_store_n(&g_resume_pending, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_worker_render_us, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_worker_chunks, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_bound_sys, sys, __ATOMIC_RELEASE);
@@ -364,6 +488,12 @@ static void trim_out_ring_to(PsxSystem *sys, u32 keep_frames) {
     }
 }
 
+static void discard_queued_audio_locked(PsxSystem *sys) {
+    trim_out_ring_to(sys, 0u);
+    u32 pw = __atomic_load_n(&g_push_w, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_push_r, pw, __ATOMIC_RELEASE);
+}
+
 static void update_pcm_stats_and_fade_in(const PsxSystem *sys, u32 start_frame, u32 count,
                                          bool fade_in) {
     if (!g_linear_pcm || count == 0u) {
@@ -408,7 +538,9 @@ static void update_pcm_stats_and_fade_in(const PsxSystem *sys, u32 start_frame, 
 }
 
 static u32 dma_lead_frames(void) {
-    if (!g_ndsp_ready || !g_stream_active) {
+    if (!g_ndsp_ready || !g_stream_active ||
+        __atomic_load_n(&g_apt_suspended, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&g_dsp_sleeping, __ATOMIC_ACQUIRE) != 0u) {
         return 0u;
     }
     u32 play_pos = ndspChnGetSamplePos(CTR_NDSP_CH) & CTR_NDSP_DMA_MASK;
@@ -517,6 +649,30 @@ static void update_ndsp_rate_drc(PsxSystem *sys, u32 raw_ahead, u32 total_q, u64
 static void audio_pump_locked(PsxSystem *sys) {
     u64 now_us = plat_time_us();
 
+    if (__atomic_exchange_n(&g_reinit_pending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        __atomic_store_n(&g_resume_pending, 0u, __ATOMIC_RELEASE);
+        if (!reinit_ndsp_locked()) {
+            return;
+        }
+        discard_queued_audio_locked(sys);
+        if (sys) {
+            sys->stats.audio_rearms++;
+        }
+        return;
+    }
+    if (__atomic_exchange_n(&g_resume_pending, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        plat_log("[audio_ndsp] wake/restore rearm: fc=%u play=%d st=%u pos=%u\n",
+                 (unsigned)ndspGetFrameCount(), (int)ndspChnIsPlaying(CTR_NDSP_CH),
+                 (unsigned)g_loop_wb.status, (unsigned)ndspChnGetSamplePos(CTR_NDSP_CH));
+        g_wd_rearm_tries = 0u;
+        configure_ndsp_channel_locked();
+        discard_queued_audio_locked(sys);
+        if (sys) {
+            sys->stats.audio_rearms++;
+        }
+        return;
+    }
+
     /* Recover cleanly if HOME menu / sleep stopped our looping wavebuf */
     if (g_stream_active && g_loop_wb.status != NDSP_WBUF_PLAYING &&
         g_loop_wb.status != NDSP_WBUF_QUEUED) {
@@ -580,12 +736,56 @@ static void audio_pump_locked(PsxSystem *sys) {
         g_underrun_latched = false;
         g_need_fade_in = false;
         g_last_rate_us = now_us;
+        g_wd_last_pos = 0u;
+        g_wd_last_fc = ndspGetFrameCount();
+        g_wd_last_us = now_us;
+        g_wd_stall_polls = 0u;
         g_wb_active = got / CTR_NDSP_BUF_FRAMES;
         return;
     }
 
     /* 2. Steady-state streaming ahead of DSP cursor */
     u32 play_pos = ndspChnGetSamplePos(CTR_NDSP_CH) & CTR_NDSP_DMA_MASK;
+    bool chn_playing = ndspChnIsPlaying(CTR_NDSP_CH);
+    u32 cur_fc = ndspGetFrameCount();
+    if (chn_playing && play_pos != g_wd_last_pos) {
+        g_wd_last_pos = play_pos;
+        g_wd_last_fc = cur_fc;
+        g_wd_last_us = now_us;
+        g_wd_stall_polls = 0u;
+        g_wd_rearm_tries = 0u;
+    } else {
+        g_wd_stall_polls++;
+        if (g_wd_stall_polls >= 4u && (now_us - g_wd_last_us) >= 300000ULL) {
+            bool fc_alive = (cur_fc != g_wd_last_fc);
+            bool cancel_seen = (__atomic_load_n(&g_dsp_cancel_seen, __ATOMIC_ACQUIRE) != 0u);
+            plat_log("[audio_ndsp] STALL try=%u fc=%u->%u play=%d st=%u pos=%u w=%u\n",
+                     (unsigned)g_wd_rearm_tries, (unsigned)g_wd_last_fc, (unsigned)cur_fc,
+                     (int)chn_playing, (unsigned)g_loop_wb.status,
+                     (unsigned)play_pos, (unsigned)g_write_pos);
+            if (g_wd_rearm_tries == 0u && fc_alive) {
+                g_wd_rearm_tries = 1u;
+                configure_ndsp_channel_locked();
+                discard_queued_audio_locked(sys);
+                if (sys) {
+                    sys->stats.audio_rearms++;
+                }
+                return;
+            } else if (g_wd_rearm_tries < 2u && (fc_alive || cancel_seen)) {
+                g_wd_rearm_tries = 2u;
+                (void)reinit_ndsp_locked();
+                discard_queued_audio_locked(sys);
+                if (sys) {
+                    sys->stats.audio_rearms++;
+                }
+                return;
+            } else {
+                g_wd_last_us = now_us;
+                g_wd_stall_polls = 0u;
+            }
+        }
+    }
+
     u32 raw_ahead = (g_write_pos - play_pos) & CTR_NDSP_DMA_MASK;
 
     if (raw_ahead == 0u || raw_ahead > (CTR_NDSP_DMA_FRAMES / 2u)) {
@@ -664,6 +864,23 @@ void ctr_audio_step_core1(PsxSystem *sys) {
     if (!g_ndsp_ready) {
         return;
     }
+    if (__atomic_load_n(&g_apt_suspended, __ATOMIC_ACQUIRE) != 0u) {
+        return;
+    }
+    if (__atomic_load_n(&g_dsp_sleeping, __ATOMIC_ACQUIRE) != 0u) {
+        if (__atomic_load_n(&g_dsp_wake_seen, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&g_dsp_cancel_seen, __ATOMIC_ACQUIRE) != 0u) {
+            u32 now_ms = (u32)(plat_time_us() / 1000ULL);
+            u32 wake_ms = __atomic_load_n(&g_dsp_wake_ms, __ATOMIC_ACQUIRE);
+            if ((u32)(now_ms - wake_ms) < 50u) {
+                return;
+            }
+            __atomic_store_n(&g_dsp_sleeping, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_dsp_wake_seen, 0u, __ATOMIC_RELEASE);
+        } else {
+            return;
+        }
+    }
     if (__atomic_exchange_n(&g_pump_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
         return;
     }
@@ -684,7 +901,9 @@ void ctr_audio_get_telemetry(const PsxSystem *sys, CtrAudioTelemetry *out) {
     }
     memset(out, 0, sizeof(*out));
     u32 lead = dma_lead_frames();
-    if (g_ndsp_ready) {
+    bool sleeping = (__atomic_load_n(&g_apt_suspended, __ATOMIC_ACQUIRE) != 0u) ||
+                    (__atomic_load_n(&g_dsp_sleeping, __ATOMIC_ACQUIRE) != 0u);
+    if (g_ndsp_ready && !sleeping) {
         out->playing = ndspChnIsPlaying(CTR_NDSP_CH);
     }
     out->wb_active = lead / CTR_NDSP_BUF_FRAMES;
@@ -728,15 +947,22 @@ void ctr_audio_shutdown(void) {
     __atomic_store_n(&g_bound_sys, NULL, __ATOMIC_RELEASE);
     g_stream_active = false;
     g_write_pos = 0u;
-    if (!g_ndsp_ready) {
-        return;
+    if (g_audio_apt_hooked) {
+        aptUnhook(&g_audio_apt_cookie);
+        g_audio_apt_hooked = false;
     }
-    ndspChnWaveBufClear(CTR_NDSP_CH);
-    ndspChnReset(CTR_NDSP_CH);
-    ndspExit();
+    if (g_audio_dsp_hooked) {
+        dspUnhook(&g_audio_dsp_cookie);
+        g_audio_dsp_hooked = false;
+    }
+    if (g_ndsp_ready) {
+        ndspChnWaveBufClear(CTR_NDSP_CH);
+        ndspChnReset(CTR_NDSP_CH);
+        ndspExit();
+        g_ndsp_ready = false;
+    }
     if (g_linear_pcm) {
         linearFree(g_linear_pcm);
         g_linear_pcm = NULL;
     }
-    g_ndsp_ready = false;
 }
