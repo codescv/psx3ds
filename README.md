@@ -1,4 +1,4 @@
-# psx3ds — A PlayStation 1 emulator for Nintendo 3DS, tuned for ARM11 (`v0.2.10`)
+# psx3ds — A PlayStation 1 emulator for Nintendo 3DS, tuned for ARM11 (`v0.2.11`)
 
 psx3ds is a PlayStation 1 (PSX) emulator for the Nintendo 3DS, written in C11 and ARMv6K
 assembly. It is designed around the 3DS ARM11 MPCore CPU (ARMv6K + VFPv2, **no NEON, no ARMv7**)
@@ -187,11 +187,11 @@ Useful `psx3ds-cli` options (run `psx3ds-cli --help` for all of them):
 
 ### Installation (CIA via FBI or 3DSX via Homebrew Launcher)
 
-Grab the latest release bundle (`psx3ds-v0.2.10-3ds.zip` or standalone `psx3ds.cia` / `psx3ds.3dsx`)
+Grab the latest release bundle (`psx3ds-v0.2.11-3ds.zip` or standalone `psx3ds.cia` / `psx3ds.3dsx`)
 from [**GitHub Releases**](https://github.com/codescv/psx3ds/releases):
 
 * **Option A — Installable `.cia` (Recommended on Luma3DS, New 3DS & Old 3DS):**
-  1. Copy `psx3ds.cia` to `sdmc:/cia/psx3ds.cia` (or extract `psx3ds-v0.2.10-3ds.zip` to the root
+  1. Copy `psx3ds.cia` to `sdmc:/cia/psx3ds.cia` (or extract `psx3ds-v0.2.11-3ds.zip` to the root
      of your SD card).
   2. Open **FBI** → `SD` → `cia` → `psx3ds.cia` → **Install and delete CIA**, then launch
      **PSX3DS** from the 3DS Home Menu.
@@ -252,10 +252,11 @@ or `sdmc:/psx/` (never the SD root), it is used instead (badge e.g. `[SCPH1001]`
 * **HLE Direct**: no BIOS at all; psx3ds loads the disc's boot EXE straight into RAM and emulates
   the kernel (events, pads, `cdrom:` `open`/`read`/`Load`/`LoadExec`). Fastest, least compatible.
 
-**Debugging a black screen:** the `2:HUD` tab shows `PC`, `CD Rd` (sectors read) and `IRQ` state, and
-the `4:LOG` tab shows the boot log (`[bios]`, `[cdboot] SYSTEM.CNF BOOT=...`, `[cdrom]`, `[hle]`, guest
-`[tty]` output). The full log is also written to `sdmc:/psx3ds/psx3ds.log` (`Dump Log` saves
-`sdmc:/psx3ds/psx3ds_dump.log`) — a photo of `2:HUD` + `4:LOG` is the best bug report.
+**Debugging & telemetry (`3:CTRL` switches):** the `2:HUD` tab shows `PC`, `CD Rd` (sectors read)
+and `IRQ` state. In the `3:CTRL` tab you can toggle runtime logging (`Log File` ->
+`sdmc:/psx3ds/psx3ds.log`) and performance telemetry (`Telem`: `OFF` / `File` ->
+`sdmc:/psx3ds/telemetry.jsonl` / `UDP+File` when `host=` is configured in
+`sdmc:/psx3ds/telemetry.cfg`), with preferences saved automatically to `telemetry.cfg`.
 The emulator creates the `psx3ds/` directories on first launch.
 
 > [!NOTE]
@@ -277,6 +278,12 @@ The emulator creates the `psx3ds/` directories on first launch.
 > buffer 16 KiB aligned so it shares VIPT cache colours with the 1 MiB-aligned RX mirror, (3) pads
 > every block to a 32-byte cache line, and (4) saves `SP` in `jit_enter` (`PsxCpu.jit_saved_sp`,
 > offset `0x270`) and restores it in every `jit_exit*` path before `pop {r4-r12, pc}`.
+
+> [!NOTE]
+> **`v0.2.11` kickoff performance, UI log/telemetry toggles & sleep audio fix:**
+> - **Kickoff & scene-transition speedup (`src/core/timers.c`, `src/jit/`, `src/gpu_hw/`):** Added 2-site HBlank Timer-1 (`0x1F801110`) `$ra` polling idle-skip tracking (`poll_t1_ra0`/`poll_t1_ra1`) for games alternating between poll call sites, batched JIT D-cache commits once per compile batch instead of per block, eliminated redundant eager rescan work (`scan_ready`) with tightened eager compile budget (`16` blocks / depth `3`) and slim `JitScanResult` clearing, plus 32-bit paired Morton texture decoders (`gpu_morton.c`), opaque-CLUT STP skip, and direct `svcFlushProcessDataCache` calls — eliminating kickoff stutter in *Winning Eleven 2002* on New 3DS.
+> - **UI log & telemetry controls (`src/platform/3ds/`):** Removed the `4:LOG` bottom-screen tab and added runtime **`Log File`** (`sdmc:/psx3ds/psx3ds.log`) and **`Telem`** (`OFF` / `File` / `UDP+File`) toggles in **`3:CTRL`** persisted to `sdmc:/psx3ds/telemetry.cfg`. Local `telemetry.jsonl` capture is decoupled from `ac:u`/`soc:u` Wi-Fi UDP with `256 KiB` (N3DS) / `32 KiB` (O3DS) file buffering flushed on UI pause and shutdown instead of mid-gameplay `fflush` stalls.
+> - **Sleep / lid-close audio recovery (`src/platform/3ds/audio_ndsp.c`):** Added lock-free `aptHook` and `dspHook` handlers plus a `300 ms` playback-stall watchdog to cleanly reset and re-prime the single looping NDSP DMA channel after lid sleep/wakeup or HOME Menu restore, escalating to full `ndspExit()`/`ndspInit()` recovery on `DSPHOOK_ONCANCEL` or persistent stall.
 
 > [!NOTE]
 > **`v0.2.10` R3000A GTE IRQ fix & opt-in UDP telemetry:**
