@@ -82,8 +82,8 @@ static void build_tw_maps(const GpuTexWindowKey *tw, u8 u_map[256], u8 v_map[256
  * Region STP classification from per-8x8-tile masks. Coordinates are inclusive texel
  * bounds inside the 256x256 page; spans >= 256 (wrapping / repeat) cover the full axis.
  */
-GpuTexAlphaClass gpu_tex_tiles_classify(const GpuTexTileMasks *tm,
-                                        s32 u_lo, s32 v_lo, s32 u_hi, s32 v_hi) {
+__attribute__((noinline)) GpuTexAlphaClass gpu_tex_tiles_classify(
+    const GpuTexTileMasks *tm, s32 u_lo, s32 v_lo, s32 u_hi, s32 v_hi) {
     if (tm == NULL) {
         return GPU_TEX_ALPHA_MIXED;
     }
@@ -352,6 +352,34 @@ void gpu_morton_swizzle_vram_24bpp_8888(u32 *dst_morton, u32 dst_w, u32 dst_h,
     u32 max_y = h_px < dst_h ? (u32)h_px : dst_h;
     u32 tiles_x = dst_w >> 3;
     u32 base_byte_x = ((u32)src_x & 0x3FFu) * 2u;
+
+    if (base_byte_x + max_x * 3u <= 2048u && (max_x & 7u) == 0u && (max_y & 7u) == 0u) {
+        u32 n_tx = max_x >> 3;
+        u32 n_ty = max_y >> 3;
+        for (u32 ty = 0u; ty < n_ty; ++ty) {
+            const u8 *rows[8];
+            for (u32 ry = 0u; ry < 8u; ++ry) {
+                u32 vy = ((u32)src_y + (ty << 3) + ry) & 0x1FFu;
+                rows[ry] = (const u8 *)(vram + (vy << 10)) + base_byte_x;
+            }
+            for (u32 tx = 0u; tx < n_tx; ++tx) {
+                u32 *tile = dst_morton + (((ty * tiles_x) + tx) << 6);
+                u32 bx_off = tx * 24u;
+                for (u32 ry = 0u; ry < 8u; ++ry) {
+                    const u8 *p = rows[ry] + bx_off;
+                    u32 my = k_morton_y[ry];
+                    for (u32 rx = 0u; rx < 8u; ++rx) {
+                        u32 r8 = p[0];
+                        u32 g8 = p[1];
+                        u32 b8 = p[2];
+                        p += 3u;
+                        tile[my + k_morton_x[rx]] = (r8 << 24) | (g8 << 16) | (b8 << 8) | 0xFFu;
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     for (u32 y = 0; y < max_y; ++y) {
         u32 vy = ((u32)src_y + y) & 0x1FFu;

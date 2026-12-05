@@ -209,6 +209,37 @@ static void mdec_push_out_word(PsxMdec *m, MdecStream *ms, u32 w) {
     }
 }
 
+static void mdec_push_out_words(PsxMdec *m, MdecStream *ms, const void *src_bytes, u32 nwords) {
+    if (nwords == 0u) {
+        return;
+    }
+    const u8 *sb = (const u8 *)src_bytes;
+    if (ms && ms->out_buf) {
+        u32 room = ms->out_cap_w - (ms->out_head - ms->out_tail);
+        u32 push = (nwords < room) ? nwords : room;
+        if (push > 0u) {
+            u32 mask = ms->out_cap_w - 1u;
+            u32 pos = ms->out_head & mask;
+            u32 first = ms->out_cap_w - pos;
+            if (first > push) {
+                first = push;
+            }
+            memcpy(&ms->out_buf[pos], sb, (size_t)first * sizeof(u32));
+            if (push > first) {
+                memcpy(ms->out_buf, sb + (size_t)first * sizeof(u32),
+                       (size_t)(push - first) * sizeof(u32));
+            }
+            ms->out_head += push;
+        }
+    }
+    if (m->out_w < 768u) {
+        u32 fifo_room = 768u - m->out_w;
+        u32 fpush = (nwords < fifo_room) ? nwords : fifo_room;
+        memcpy(&m->out_fifo[m->out_w], sb, (size_t)fpush * sizeof(u32));
+        m->out_w += fpush;
+    }
+}
+
 static void mdec_emit_macroblock(PsxSystem *sys) {
     PsxMdec    *m  = &sys->mdec;
     MdecStream *ms = mdec_get_stream(sys);
@@ -247,7 +278,7 @@ static void mdec_emit_macroblock(PsxSystem *sys) {
     }
 
     /* Color 16x16 macroblock (blocks: 0=Cr, 1=Cb, 2=Y1, 3=Y2, 4=Y3, 5=Y4) */
-    u8 rgb_bytes[16u * 16u * 3u];
+    alignas(4) u8 rgb_bytes[16u * 16u * 3u];
     s32 bias = is_signed ? 0 : 128;
 
     for (u32 cy = 0u; cy < 8u; cy++) {
@@ -294,24 +325,20 @@ static void mdec_emit_macroblock(PsxSystem *sys) {
 
     if (m->out_depth == 3u) {
         /* 15-bit RGB5A1 (256 pixels = 128 u32 words) */
-        for (u32 i = 0u; i < 256u; i += 2u) {
-            u16 p0 = (u16)(((u16)(rgb_bytes[i * 3u + 0u] >> 3)) |
-                           ((u16)(rgb_bytes[i * 3u + 1u] >> 3) << 5) |
-                           ((u16)(rgb_bytes[i * 3u + 2u] >> 3) << 10) | mask15);
-            u16 p1 = (u16)(((u16)(rgb_bytes[(i + 1u) * 3u + 0u] >> 3)) |
-                           ((u16)(rgb_bytes[(i + 1u) * 3u + 1u] >> 3) << 5) |
-                           ((u16)(rgb_bytes[(i + 1u) * 3u + 2u] >> 3) << 10) | mask15);
-            mdec_push_out_word(m, ms, (u32)p0 | ((u32)p1 << 16));
+        u32 out15[128];
+        for (u32 w = 0u, i = 0u; w < 128u; w++, i += 6u) {
+            u16 p0 = (u16)(((u16)(rgb_bytes[i + 0u] >> 3)) |
+                           ((u16)(rgb_bytes[i + 1u] >> 3) << 5) |
+                           ((u16)(rgb_bytes[i + 2u] >> 3) << 10) | mask15);
+            u16 p1 = (u16)(((u16)(rgb_bytes[i + 3u] >> 3)) |
+                           ((u16)(rgb_bytes[i + 4u] >> 3) << 5) |
+                           ((u16)(rgb_bytes[i + 5u] >> 3) << 10) | mask15);
+            out15[w] = (u32)p0 | ((u32)p1 << 16);
         }
+        mdec_push_out_words(m, ms, out15, 128u);
     } else {
-        /* 24-bit RGB888 (768 bytes = 192 u32 words) */
-        for (u32 i = 0u; i < 768u; i += 4u) {
-            u32 w = (u32)rgb_bytes[i + 0u] |
-                    ((u32)rgb_bytes[i + 1u] << 8) |
-                    ((u32)rgb_bytes[i + 2u] << 16) |
-                    ((u32)rgb_bytes[i + 3u] << 24);
-            mdec_push_out_word(m, ms, w);
-        }
+        /* 24-bit RGB888 (768 bytes = 192 little-endian u32 words) */
+        mdec_push_out_words(m, ms, rgb_bytes, 192u);
     }
 }
 

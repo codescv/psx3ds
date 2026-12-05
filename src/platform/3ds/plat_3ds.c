@@ -413,6 +413,7 @@ static char      g_log_ring[CTR_LOG_LINES][CTR_LOG_COLS + 1u];
 static u32       g_log_head = 0u;  /* index of oldest line */
 static u32       g_log_count = 0u; /* valid lines */
 static FILE     *g_log_fp = NULL;
+static char      g_log_file_buf[4096];
 static bool      g_log_fp_tried = false;
 static u32       g_log_fp_bytes = 0u;
 static char      g_tty_line[160];
@@ -456,6 +457,9 @@ static void log_file_write_locked(const char *s, u32 len) {
         g_log_fp_tried = true;
         (void)mkdir("sdmc:/psx3ds", 0777);
         g_log_fp = fopen(CTR_LOG_FILE, "w"); /* truncate once per app run */
+        if (g_log_fp) {
+            (void)setvbuf(g_log_fp, g_log_file_buf, _IOFBF, sizeof(g_log_file_buf));
+        }
         g_log_fp_bytes = 0u;
     }
     if (!g_log_fp || g_log_fp_bytes >= CTR_LOG_FILE_CAP) {
@@ -469,7 +473,6 @@ static void log_file_write_locked(const char *s, u32 len) {
     if (g_log_fp_bytes >= CTR_LOG_FILE_CAP) {
         (void)fputs("[log] size cap reached, further lines only in ring\n", g_log_fp);
     }
-    (void)fflush(g_log_fp);
 }
 
 /* Caller holds g_log_lock. */
@@ -544,6 +547,14 @@ void ctr_log_clear(void) {
     LightLock_Unlock(&g_log_lock);
 }
 
+void ctr_log_flush(void) {
+    LightLock_Lock(&g_log_lock);
+    if (g_log_fp) {
+        (void)fflush(g_log_fp);
+    }
+    LightLock_Unlock(&g_log_lock);
+}
+
 bool ctr_log_dump(const char *path) {
     if (!path || path[0] == '\0') {
         return false;
@@ -573,6 +584,7 @@ bool ctr_log_dump(const char *path) {
         }
     }
     free(snap);
+    ctr_log_flush();
     return ok;
 }
 

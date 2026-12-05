@@ -822,6 +822,36 @@ void gpu_dma_write_words_untimed(PsxSystem *sys, const u32 *src, u32 n) {
     PsxGpu *g = &sys->gpu;
     u32 i = 0u;
     while (i < n) {
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        if (g->st == GP0_IMG_LOAD &&
+            g->env.check_mask == 0u && g->env.set_mask == 0u &&
+            g->xfer_cx == 0u && (g->xfer_w & 1u) == 0u &&
+            (u32)g->xfer_x + (u32)g->xfer_w <= PSX_VRAM_W &&
+            (u32)g->xfer_y + (u32)g->xfer_h <= PSX_VRAM_H) {
+            u32 row_words = (u32)g->xfer_w >> 1;
+            if (row_words > 0u) {
+                while (i + row_words <= n && g->xfer_cy < g->xfer_h &&
+                       g->xfer_words_left >= row_words) {
+                    u16 *dst_row = &g->vram[((u32)g->xfer_y + (u32)g->xfer_cy) * PSX_VRAM_W +
+                                            (u32)g->xfer_x];
+                    memcpy(dst_row, &src[i], (size_t)row_words * sizeof(u32));
+                    i += row_words;
+                    g->xfer_cy++;
+                    g->xfer_words_left -= row_words;
+                }
+                if (g->xfer_words_left == 0u) {
+                    g->st = GP0_IDLE;
+                    notify_vram_written_wrapped(g, g->xfer_x, g->xfer_y, g->xfer_w, g->xfer_h);
+                }
+                if (i >= n) {
+                    break;
+                }
+                if (g->st == GP0_IDLE) {
+                    continue;
+                }
+            }
+        }
+#endif
         if (g->st == GP0_IDLE) {
             u32 w0 = src[i];
             u8 op = (u8)(w0 >> 24);

@@ -577,6 +577,88 @@ static int test_480i_field_toggles_every_frame(PsxSystem *sys) {
     return 0;
 }
 
+static int test_bulk_img_load_dma(PsxSystem *sys) {
+    gpu_reset(sys);
+    const GpuBackend *orig_be   = sys->gpu.be;
+    void             *orig_self = sys->gpu.be_self;
+
+    MockBackendState mock;
+    memset(&mock, 0, sizeof(mock));
+    sys->gpu.be      = &s_mock_be;
+    sys->gpu.be_self = &mock;
+
+    /* 1. Even-width 24x16 unmasked GP0(A0h) streamed via gpu_dma_write_words (bulk path) */
+    const u16 x0 = 64u, y0 = 32u, w = 24u, h = 16u;
+    sys->gpu.vram[((y0 + 0u) * PSX_VRAM_W) + (x0 + w)] = 0x55AAu; /* guard sentinel */
+    sys->gpu.vram[((y0 + h) * PSX_VRAM_W) + x0]        = 0xAA55u;
+
+    u32 pkt[3u + (24u * 16u) / 2u];
+    pkt[0] = 0xA0000000u;
+    pkt[1] = (u32)x0 | ((u32)y0 << 16);
+    pkt[2] = (u32)w  | ((u32)h << 16);
+    for (u32 r = 0u; r < h; r++) {
+        for (u32 c = 0u; c < w; c += 2u) {
+            u16 p0 = (u16)(((r << 8) | c) & 0x7FFFu);
+            u16 p1 = (u16)((((r << 8) | (c + 1u)) ^ 0x1357u) & 0x7FFFu);
+            pkt[3u + r * (w >> 1) + (c >> 1)] = (u32)p0 | ((u32)p1 << 16);
+        }
+    }
+    /* Send header + partial chunk (40 words), then remainder in second burst */
+    gpu_dma_write_words(sys, pkt, 40u);
+    CHECK_EQ_U32(mock.written_calls, 0u, "partial bulk GP0(A0h) still waiting for rows");
+    gpu_dma_write_words(sys, &pkt[40], (u32)(3u + (24u * 16u) / 2u - 40u));
+    CHECK_EQ_U32(mock.written_calls, 1u, "completed bulk GP0(A0h) notified vram_written");
+    CHECK_EQ_U32((gpu_stat(sys) >> 26) & 1u, 1u, "GP0 idle after bulk GP0(A0h)");
+    CHECK_EQ_U32(sys->gpu.vram[((y0 + 0u) * PSX_VRAM_W) + (x0 + w)], 0x55AAu, "right guard intact");
+    CHECK_EQ_U32(sys->gpu.vram[((y0 + h) * PSX_VRAM_W) + x0], 0xAA55u, "bottom guard intact");
+
+    for (u32 r = 0u; r < h; r++) {
+        for (u32 c = 0u; c < w; c += 2u) {
+            u16 exp0 = (u16)(((r << 8) | c) & 0x7FFFu);
+            u16 exp1 = (u16)((((r << 8) | (c + 1u)) ^ 0x1357u) & 0x7FFFu);
+            CHECK_EQ_U32(sys->gpu.vram[((y0 + r) * PSX_VRAM_W) + x0 + c], exp0, "bulk pix0");
+            CHECK_EQ_U32(sys->gpu.vram[((y0 + r) * PSX_VRAM_W) + x0 + c + 1u], exp1, "bulk pix1");
+        }
+    }
+
+    /* 2. Odd-width 13x5 GP0(A0h) (fallback path) */
+    const u16 ox = 10u, oy = 200u, ow = 13u, oh = 5u;
+    const u32 owords = ((u32)ow * (u32)oh + 1u) >> 1; /* 33 words */
+    u32 opkt[3u + 33u];
+    opkt[0] = 0xA0000000u;
+    opkt[1] = (u32)ox | ((u32)oy << 16);
+    opkt[2] = (u32)ow | ((u32)oh << 16);
+    for (u32 k = 0u; k < owords; k++) {
+        u16 p0 = (u16)(0x1000u + k * 2u);
+        u16 p1 = (u16)(0x1001u + k * 2u);
+        opkt[3u + k] = (u32)p0 | ((u32)p1 << 16);
+    }
+    gpu_dma_write_words(sys, opkt, 3u + owords);
+    CHECK_EQ_U32(mock.written_calls, 2u, "odd-width GP0(A0h) completed");
+    CHECK_EQ_U32(sys->gpu.vram[((oy + oh - 1u) * PSX_VRAM_W) + ox + ow - 1u],
+                 0x1000u + (ow * oh - 1u), "odd-width last pixel exact");
+
+    /* 3. Even-width masked GP0(A0h) must still obey check_mask bit 15 */
+    gpu_gp0_write(sys, 0xE6000002u); /* check_mask = 1 */
+    sys->gpu.vram[(10u * PSX_VRAM_W) + 20u] = 0x8001u; /* protected */
+    sys->gpu.vram[(10u * PSX_VRAM_W) + 21u] = 0x0001u; /* writable */
+    u32 mpkt[3u + 16u];
+    mpkt[0] = 0xA0000000u;
+    mpkt[1] = 20u | (10u << 16);
+    mpkt[2] = 8u  | (4u << 16);
+    for (u32 k = 0u; k < 16u; k++) {
+        mpkt[3u + k] = 0x22223333u;
+    }
+    gpu_dma_write_words(sys, mpkt, 3u + 16u);
+    CHECK_EQ_U32(sys->gpu.vram[(10u * PSX_VRAM_W) + 20u], 0x8001u, "masked load kept bit15=1 pixel");
+    CHECK_EQ_U32(sys->gpu.vram[(10u * PSX_VRAM_W) + 21u], 0x2222u, "masked load wrote bit15=0 pixel");
+    gpu_gp0_write(sys, 0xE6000000u);
+
+    sys->gpu.be      = orig_be;
+    sys->gpu.be_self = orig_self;
+    return 0;
+}
+
 int main(void) {
     memset(&s_sys, 0, sizeof(s_sys));
     psx_config_defaults(&s_sys.cfg, false);
@@ -593,6 +675,7 @@ int main(void) {
     if (test_dual_backend_contract(&s_sys) != 0) return 1;
     if (test_480i_field_toggles_every_frame(&s_sys) != 0) return 1;
     if (test_vram_copy_noop_and_masked_load(&s_sys) != 0) return 1;
+    if (test_bulk_img_load_dma(&s_sys) != 0) return 1;
 
     /* Smoke test gpu_state save & load paths */
     StateIO st = { .writing = true, .error = false, .buf = NULL, .pos = 0u, .cap = 0u };

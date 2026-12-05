@@ -803,6 +803,7 @@ int main(int argc, char **argv) {
     }
     free(sys);
     free(ui);
+    ctr_log_flush();
     ctr_telemetry_shutdown();
     ctr_audio_shutdown();
     romfsExit();

@@ -123,6 +123,7 @@ PsxResult ctr_capture_bottom_screen_ppm(const char *path); /* 320x240 touch UI *
 u32  ctr_log_count(void);
 u32  ctr_log_get(u32 idx_from_oldest, char *out, u32 cap); /* returns strlen(out) */
 void ctr_log_clear(void);
+void ctr_log_flush(void);
 bool ctr_log_dump(const char *path);
 void ctr_log_tty_putc(char c); /* line-buffers guest TTY as "[tty] ..." lines */
 

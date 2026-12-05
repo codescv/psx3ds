@@ -84,24 +84,31 @@ static void dma_xfer_chunk(PsxSystem *sys, u32 ch, u32 madr, u32 words,
     while (rem > 0u) {
         u32 n = (rem > 256u) ? 256u : rem;
         if (from_ram) {
-            if (!backward) {
-                bus_dma_read_words(sys, cur, buf, n);
+            const u32 *src_ptr;
+            if (!backward && cur + n * 4u <= PSX_RAM_SIZE) {
+                src_ptr = (const u32 *)(const void *)(sys->bus.ram + cur);
                 cur = (cur + n * 4u) & 0x1FFFFCu;
             } else {
-                for (u32 i = 0u; i < n; i++) {
-                    bus_dma_read_words(sys, cur, &buf[i], 1u);
-                    cur = (cur - 4u) & 0x1FFFFCu;
+                if (!backward) {
+                    bus_dma_read_words(sys, cur, buf, n);
+                    cur = (cur + n * 4u) & 0x1FFFFCu;
+                } else {
+                    for (u32 i = 0u; i < n; i++) {
+                        bus_dma_read_words(sys, cur, &buf[i], 1u);
+                        cur = (cur - 4u) & 0x1FFFFCu;
+                    }
                 }
+                src_ptr = buf;
             }
             switch (ch) {
                 case PSX_DMA_CH_MDEC_IN:
-                    (void)mdec_dma_in_words(sys, buf, n);
+                    (void)mdec_dma_in_words(sys, src_ptr, n);
                     break;
                 case PSX_DMA_CH_GPU:
-                    gpu_dma_write_words(sys, buf, n);
+                    gpu_dma_write_words(sys, src_ptr, n);
                     break;
                 case PSX_DMA_CH_SPU:
-                    spu_dma_write_words(sys, buf, n);
+                    spu_dma_write_words(sys, src_ptr, n);
                     break;
                 default:
                     /* PIO / read-only device channels ignore RAM->dev writes */

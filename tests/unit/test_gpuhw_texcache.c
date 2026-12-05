@@ -636,6 +636,54 @@ static int test_texcache_hint_table(u16 *vram) {
     return 0;
 }
 
+static int test_morton_24bpp_tile_fastpath(u16 *vram) {
+    memset(vram, 0, GPU_HW_VRAM_W * GPU_HW_VRAM_H * sizeof(u16));
+
+    /* Fill 320x240 24bpp source starting at (128, 16) with deterministic RGB bytes */
+    const u16 sx = 128u, sy = 16u;
+    for (u32 y = 0u; y < 240u; y++) {
+        u8 *row = (u8 *)(vram + (((sy + y) & 0x1FFu) << 10)) + sx * 2u;
+        for (u32 x = 0u; x < 320u; x++) {
+            row[x * 3u + 0u] = (u8)((x * 3u + y) & 0xFFu);
+            row[x * 3u + 1u] = (u8)((y * 5u + x) & 0xFFu);
+            row[x * 3u + 2u] = (u8)((x ^ (y * 7u)) & 0xFFu);
+        }
+    }
+
+    u32 *dst512 = (u32 *)calloc(512u * 256u, sizeof(u32));
+    CHECK(dst512 != NULL, "calloc 512x256 RGBA8 buffer");
+    gpu_morton_swizzle_vram_24bpp_8888(dst512, 512u, 256u, vram, sx, sy, 320u, 240u);
+
+    for (u32 y = 0u; y < 240u; y++) {
+        for (u32 x = 0u; x < 320u; x++) {
+            u32 r8 = (u32)((x * 3u + y) & 0xFFu);
+            u32 g8 = (u32)((y * 5u + x) & 0xFFu);
+            u32 b8 = (u32)((x ^ (y * 7u)) & 0xFFu);
+            u32 exp = (r8 << 24) | (g8 << 16) | (b8 << 8) | 0xFFu;
+            u32 got = dst512[gpu_morton_index(x, y, 512u)];
+            CHECK(got == exp, "tile-order 24bpp swizzle matches Morton index pixel-for-pixel");
+        }
+    }
+    free(dst512);
+
+    /* Odd-sized 19x13 fallback into 64x32 buffer */
+    u32 *dst64 = (u32 *)calloc(64u * 32u, sizeof(u32));
+    CHECK(dst64 != NULL, "calloc 64x32 RGBA8 buffer");
+    gpu_morton_swizzle_vram_24bpp_8888(dst64, 64u, 32u, vram, sx, sy, 19u, 13u);
+    for (u32 y = 0u; y < 13u; y++) {
+        for (u32 x = 0u; x < 19u; x++) {
+            u32 r8 = (u32)((x * 3u + y) & 0xFFu);
+            u32 g8 = (u32)((y * 5u + x) & 0xFFu);
+            u32 b8 = (u32)((x ^ (y * 7u)) & 0xFFu);
+            u32 exp = (r8 << 24) | (g8 << 16) | (b8 << 8) | 0xFFu;
+            u32 got = dst64[gpu_morton_index(x, y, 64u)];
+            CHECK(got == exp, "odd-sized 24bpp swizzle fallback exact");
+        }
+    }
+    free(dst64);
+    return 0;
+}
+
 int main(void) {
     u16 *vram = (u16 *)calloc(GPU_HW_VRAM_W * GPU_HW_VRAM_H, sizeof(u16));
     CHECK(vram != NULL, "calloc 1 MiB shadow VRAM");
@@ -648,7 +696,8 @@ int main(void) {
         test_small_mem_mru_inflight(vram) != 0 ||
         test_texpage_wrap_and_cell_coherence(vram) != 0 ||
         test_texcache_clut_dirty_victim_priority(vram) != 0 ||
-        test_texcache_hint_table(vram) != 0) {
+        test_texcache_hint_table(vram) != 0 ||
+        test_morton_24bpp_tile_fastpath(vram) != 0) {
         free(vram);
         return 1;
     }
