@@ -152,6 +152,7 @@ bool ctr_telemetry_init(const CtrHwInfo *hw) {
     u32  interval = CTR_TELEM_DEFAULT_INTV;
     bool send_logs = true;
     bool file_enabled = false;
+    bool enabled = false;
 
     char line[256];
     while (fgets(line, sizeof(line), fp) != NULL) {
@@ -185,11 +186,14 @@ bool ctr_telemetry_init(const CtrHwInfo *hw) {
         } else if (strcmp(key, "file") == 0) {
             file_enabled = (strcmp(val, "1") == 0 || strcmp(val, "true") == 0 ||
                             strcmp(val, "on") == 0);
+        } else if (strcmp(key, "enabled") == 0) {
+            enabled = (strcmp(val, "1") == 0 || strcmp(val, "true") == 0 ||
+                       strcmp(val, "on") == 0);
         }
     }
     fclose(fp);
 
-    if (host[0] == '\0') {
+    if (!enabled || host[0] == '\0') {
         return false;
     }
 
