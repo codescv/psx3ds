@@ -388,30 +388,24 @@ u32 plat_listdir(const char *path, char (*names)[256], u32 max) {
 }
 
 /* --------------------------------------------------------------------------
- * On-screen / SD log (v0.2.2)
+ * SD log (optional runtime-toggled file log)
  *
  * Every plat_log() line (and line-buffered guest TTY via ctr_log_tty_putc) goes to:
  *   1. svcOutputDebugString (Luma3DS / Azahar debugger),
- *   2. a 64-line circular buffer rendered by the bottom-screen "4:LOG" tab
- *      (lines wrapped at CTR_LOG_COLS visible chars),
- *   3. sdmc:/psx3ds/psx3ds.log (truncated on first open per app run, fflush per line,
- *      capped at CTR_LOG_FILE_CAP bytes so runaway logging cannot fill the SD card).
+ *   2. sdmc:/psx3ds/psx3ds.log when g_log_file_enabled is true (truncated on enable,
+ *      buffered in 32 KiB chunks, capped at CTR_LOG_FILE_CAP bytes).
  *
- * plat_log() may run on Core 1 / Core 2 worker threads, so the ring and the FILE are
- * guarded by one LightLock. Never call plat_log() from __system_allocateHeaps (newlib and
+ * plat_log() may run on Core 1 / Core 2 worker threads, so the FILE is guarded by
+ * one LightLock. Never call plat_log() from __system_allocateHeaps (newlib and
  * sdmc are not up yet).
  * -------------------------------------------------------------------------- */
-#define CTR_LOG_LINES    64u
-#define CTR_LOG_COLS     39u
 #define CTR_LOG_FILE     "sdmc:/psx3ds/psx3ds.log"
 #define CTR_LOG_FILE_CAP (4u * 1024u * 1024u)
 
 /* LightLock: 1 == unlocked (what LightLock_Init stores), so static init is safe from any
  * thread/ordering without a separate init call. */
 static LightLock g_log_lock = 1;
-static char      g_log_ring[CTR_LOG_LINES][CTR_LOG_COLS + 1u];
-static u32       g_log_head = 0u;  /* index of oldest line */
-static u32       g_log_count = 0u; /* valid lines */
+static bool      g_log_file_enabled = false;
 static FILE     *g_log_fp = NULL;
 static char      g_log_file_buf[32768];
 static bool      g_log_fp_tried = false;
@@ -420,43 +414,14 @@ static char      g_tty_line[160];
 static u32       g_tty_len = 0u;
 
 /* Caller holds g_log_lock. */
-static void log_ring_push_locked(const char *s, u32 len) {
-    char *dst;
-    if (g_log_count < CTR_LOG_LINES) {
-        dst = g_log_ring[(g_log_head + g_log_count) % CTR_LOG_LINES];
-        g_log_count++;
-    } else {
-        dst = g_log_ring[g_log_head];
-        g_log_head = (g_log_head + 1u) % CTR_LOG_LINES;
-    }
-    u32 n = len < CTR_LOG_COLS ? len : CTR_LOG_COLS;
-    for (u32 i = 0u; i < n; i++) {
-        char c = s[i];
-        dst[i] = (c == '\t') ? ' ' : (((unsigned char)c < 0x20u) ? '?' : c);
-    }
-    dst[n] = '\0';
-}
-
-/* Caller holds g_log_lock. Wraps a single logical line (no '\n') into ring rows. */
-static void log_ring_add_line_locked(const char *s, u32 len) {
-    if (len == 0u) {
-        log_ring_push_locked("", 0u);
+static void log_file_write_locked(const char *s, u32 len) {
+    if (!g_log_file_enabled) {
         return;
     }
-    while (len > 0u) {
-        u32 n = len < CTR_LOG_COLS ? len : CTR_LOG_COLS;
-        log_ring_push_locked(s, n);
-        s += n;
-        len -= n;
-    }
-}
-
-/* Caller holds g_log_lock. */
-static void log_file_write_locked(const char *s, u32 len) {
     if (!g_log_fp && !g_log_fp_tried) {
         g_log_fp_tried = true;
         (void)mkdir("sdmc:/psx3ds", 0777);
-        g_log_fp = fopen(CTR_LOG_FILE, "w"); /* truncate once per app run */
+        g_log_fp = fopen(CTR_LOG_FILE, "w"); /* truncate once per enable */
         if (g_log_fp) {
             (void)setvbuf(g_log_fp, g_log_file_buf, _IOFBF, sizeof(g_log_file_buf));
         }
@@ -471,31 +436,33 @@ static void log_file_write_locked(const char *s, u32 len) {
     (void)fputc('\n', g_log_fp);
     g_log_fp_bytes += len + 1u;
     if (g_log_fp_bytes >= CTR_LOG_FILE_CAP) {
-        (void)fputs("[log] size cap reached, further lines only in ring\n", g_log_fp);
+        (void)fputs("[log] size cap reached, further lines dropped\n", g_log_fp);
     }
 }
 
-/* Caller holds g_log_lock. */
-static void log_emit_segment_locked(const char *s, u32 len) {
-    while (len > 0u && s[len - 1u] == '\r') {
-        len--;
-    }
-    log_ring_add_line_locked(s, len);
-    log_file_write_locked(s, len);
-}
-
-/* Splits text on '\n' (dropping '\r'), pushes each line to ring + file. */
+/* Splits text on '\n' (dropping '\r'), writes each line to SD log if enabled. */
 static void log_emit_text(const char *text, u32 len) {
+    if (!__atomic_load_n(&g_log_file_enabled, __ATOMIC_ACQUIRE)) {
+        return;
+    }
     LightLock_Lock(&g_log_lock);
     u32 start = 0u;
     for (u32 i = 0u; i < len; i++) {
         if (text[i] == '\n') {
-            log_emit_segment_locked(text + start, i - start);
+            u32 seg_len = i - start;
+            while (seg_len > 0u && text[start + seg_len - 1u] == '\r') {
+                seg_len--;
+            }
+            log_file_write_locked(text + start, seg_len);
             start = i + 1u;
         }
     }
     if (start < len) {
-        log_emit_segment_locked(text + start, len - start);
+        u32 seg_len = len - start;
+        while (seg_len > 0u && text[start + seg_len - 1u] == '\r') {
+            seg_len--;
+        }
+        log_file_write_locked(text + start, seg_len);
     }
     LightLock_Unlock(&g_log_lock);
 }
@@ -514,36 +481,28 @@ void plat_log(const char *fmt, ...) {
     }
 }
 
-u32 ctr_log_count(void) {
-    LightLock_Lock(&g_log_lock);
-    u32 n = g_log_count;
-    LightLock_Unlock(&g_log_lock);
-    return n;
+bool ctr_log_file_enabled(void) {
+    return __atomic_load_n(&g_log_file_enabled, __ATOMIC_ACQUIRE);
 }
 
-u32 ctr_log_get(u32 idx_from_oldest, char *out, u32 cap) {
-    if (!out || cap == 0u) {
-        return 0u;
-    }
-    out[0] = '\0';
-    u32 len = 0u;
+void ctr_log_set_file_enabled(bool enable) {
     LightLock_Lock(&g_log_lock);
-    if (idx_from_oldest < g_log_count) {
-        const char *src = g_log_ring[(g_log_head + idx_from_oldest) % CTR_LOG_LINES];
-        while (src[len] != '\0' && len + 1u < cap) {
-            out[len] = src[len];
-            len++;
+    if (!enable) {
+        __atomic_store_n(&g_log_file_enabled, false, __ATOMIC_RELEASE);
+        if (g_log_fp) {
+            (void)fflush(g_log_fp);
+            (void)fclose(g_log_fp);
+            g_log_fp = NULL;
         }
-        out[len] = '\0';
+        g_log_fp_tried = false;
+        g_log_fp_bytes = 0u;
+    } else {
+        if (!g_log_file_enabled) {
+            g_log_fp_tried = false;
+            g_log_fp_bytes = 0u;
+        }
+        __atomic_store_n(&g_log_file_enabled, true, __ATOMIC_RELEASE);
     }
-    LightLock_Unlock(&g_log_lock);
-    return len;
-}
-
-void ctr_log_clear(void) {
-    LightLock_Lock(&g_log_lock);
-    g_log_head = 0u;
-    g_log_count = 0u;
     LightLock_Unlock(&g_log_lock);
 }
 
@@ -553,39 +512,6 @@ void ctr_log_flush(void) {
         (void)fflush(g_log_fp);
     }
     LightLock_Unlock(&g_log_lock);
-}
-
-bool ctr_log_dump(const char *path) {
-    if (!path || path[0] == '\0') {
-        return false;
-    }
-    /* Snapshot under the lock, write without it (SD I/O can be slow). */
-    char (*snap)[CTR_LOG_COLS + 1u] = malloc(sizeof(g_log_ring));
-    if (!snap) {
-        return false;
-    }
-    LightLock_Lock(&g_log_lock);
-    u32 n = g_log_count;
-    for (u32 i = 0u; i < n; i++) {
-        memcpy(snap[i], g_log_ring[(g_log_head + i) % CTR_LOG_LINES], CTR_LOG_COLS + 1u);
-    }
-    LightLock_Unlock(&g_log_lock);
-
-    FILE *fp = fopen(path, "w");
-    bool ok = (fp != NULL);
-    if (ok) {
-        ok = fprintf(fp, "# psx3ds v%s on-screen log dump (%u lines)\n",
-                     PSX3DS_VERSION_STR, (unsigned)n) > 0;
-        for (u32 i = 0u; ok && i < n; i++) {
-            ok = fprintf(fp, "%s\n", snap[i]) >= 0;
-        }
-        if (fclose(fp) != 0) {
-            ok = false;
-        }
-    }
-    free(snap);
-    ctr_log_flush();
-    return ok;
 }
 
 void ctr_log_tty_putc(char c) {

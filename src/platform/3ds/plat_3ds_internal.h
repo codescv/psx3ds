@@ -31,14 +31,15 @@ typedef enum CtrUiAction {
     CTR_UI_OPEN_BROWSER,
     CTR_UI_QUIT_APP,
     CTR_UI_TOGGLE_BIOS_MODE,
-    CTR_UI_TOGGLE_CD_BOOT
+    CTR_UI_TOGGLE_CD_BOOT,
+    CTR_UI_TOGGLE_LOG_FILE,
+    CTR_UI_CYCLE_TELEMETRY
 } CtrUiAction;
 
-#define CTR_UI_TAB_ROMS 0u
-#define CTR_UI_TAB_HUD  1u
-#define CTR_UI_TAB_CTRL 2u
-#define CTR_UI_TAB_LOG  3u
-#define CTR_UI_TAB_COUNT 4u
+#define CTR_UI_TAB_ROMS  0u
+#define CTR_UI_TAB_HUD   1u
+#define CTR_UI_TAB_CTRL  2u
+#define CTR_UI_TAB_COUNT 3u
 
 #define CTR_BIOS_MODE_AUTO 0u /* external SD BIOS if found, else built-in OpenBIOS */
 #define CTR_BIOS_MODE_HLE  1u /* BIOS-less HLE kernel (direct boot) */
@@ -46,7 +47,7 @@ typedef enum CtrUiAction {
 #define CTR_UI_FRAME_RING  32u
 
 typedef struct CtrUiState {
-    u8   active_tab;      /* CTR_UI_TAB_*: 0 ROMS, 1 HUD, 2 CTRL, 3 LOG */
+    u8   active_tab;      /* CTR_UI_TAB_*: 0 ROMS, 1 HUD, 2 CTRL */
     u8   bios_mode;       /* CTR_BIOS_MODE_* */
     bool cd_fast_boot;    /* -> PsxConfig.cd_fast_boot: sideload disc EXE vs native BIOS CD boot */
     u8   state_slot;      /* 0..3 */
@@ -57,7 +58,6 @@ typedef struct CtrUiState {
     char rom_labels[128][64];
     char bios_path[256];  /* external SD BIOS path, or "builtin" */
     char bios_badge[32];  /* e.g. "SCPH1001", "OPENBIOS" */
-    u32  log_scroll;      /* LOG tab: lines scrolled up from the newest (0 = follow tail) */
     char status_msg[64];
     u32  status_timer;
     u16  touch_extra_buttons; /* active-high L2/R2/L3/R3 touch pads for Old 3DS */
@@ -105,12 +105,24 @@ void ctr_audio_shutdown(void);
 u32  ctr_audio_queued_frames(void);
 
 /* telemetry_3ds.c */
-bool ctr_telemetry_init(const CtrHwInfo *hw);
-void ctr_telemetry_shutdown(void);
-bool ctr_telemetry_active(void);
-void ctr_telemetry_on_boot(PsxSystem *sys, const CtrHwInfo *hw, const char *game_path);
-void ctr_telemetry_frame(PsxSystem *sys, const CtrHwInfo *hw);
-void ctr_telemetry_send_log(const char *line, u32 len);
+typedef enum CtrTelemMode {
+    CTR_TELEM_OFF = 0,
+    CTR_TELEM_FILE = 1,
+    CTR_TELEM_UDP_FILE = 2
+} CtrTelemMode;
+
+bool         ctr_telemetry_init(const CtrHwInfo *hw);
+void         ctr_telemetry_shutdown(void);
+bool         ctr_telemetry_active(void);
+CtrTelemMode ctr_telemetry_get_mode(void);
+bool         ctr_telemetry_has_udp_host(void);
+bool         ctr_telemetry_set_mode(CtrTelemMode mode, PsxSystem *sys,
+                                    const CtrHwInfo *hw, const char *game_path);
+void         ctr_telemetry_flush(void);
+bool         ctr_telemetry_save_prefs(bool log_file_on, CtrTelemMode mode);
+void         ctr_telemetry_on_boot(PsxSystem *sys, const CtrHwInfo *hw, const char *game_path);
+void         ctr_telemetry_frame(PsxSystem *sys, const CtrHwInfo *hw);
+void         ctr_telemetry_send_log(const char *line, u32 len);
 
 /* plat_3ds.c */
 void      ctr_input_set_touch_buttons(u16 active_high_mask);
@@ -118,13 +130,10 @@ void      ctr_input_set_scale_mode(PsxVideoScale mode);
 PsxResult ctr_capture_top_screen_ppm(const char *path);
 PsxResult ctr_capture_bottom_screen_ppm(const char *path); /* 320x240 touch UI */
 
-/* On-screen log ring (plat_log + guest TTY), mirrored to sdmc:/psx3ds/psx3ds.log */
-#define CTR_LOG_DUMP_PATH "sdmc:/psx3ds/psx3ds_dump.log"
-u32  ctr_log_count(void);
-u32  ctr_log_get(u32 idx_from_oldest, char *out, u32 cap); /* returns strlen(out) */
-void ctr_log_clear(void);
+/* SD card log file (plat_log + guest TTY -> sdmc:/psx3ds/psx3ds.log when enabled) */
+bool ctr_log_file_enabled(void);
+void ctr_log_set_file_enabled(bool enable);
 void ctr_log_flush(void);
-bool ctr_log_dump(const char *path);
 void ctr_log_tty_putc(char c); /* line-buffers guest TTY as "[tty] ..." lines */
 
 /* ui_bottom.c */

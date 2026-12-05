@@ -305,37 +305,18 @@ static bool hit_rect(int tx, int ty, int x, int y, int w, int h) {
 /*
  * Bottom-screen geometry (320x240):
  *   y  0..18  header (version, N3DS/O3DS, BIOS badge)
- *   y 20..38  tab bar: 4 tabs at x = 2 + i*79, w = 77  (1:ROMS | 2:HUD | 3:CTRL | 4:LOG)
- *   y 44..202 tab body
- *   y 208..233 HUD/CTRL: Old-3DS L2/L3/R3/R2 touch pads; LOG: Dump/Clear/Up/Down buttons
+ *   y 20..38  tab bar: 3 tabs at x = 4 + i*105, w = 102  (1:ROMS | 2:HUD | 3:CTRL)
+ *   y 43..202 tab body
+ *   y 208..233 HUD/CTRL: Old-3DS L2/L3/R3/R2 touch pads
  */
-#define TAB_X0      2
-#define TAB_PITCH   79
-#define TAB_BTN_W   77
+#define TAB_X0      4
+#define TAB_PITCH   105
+#define TAB_BTN_W   102
 #define PAD_Y       208
 #define PAD_H       26
 #define PAD_W       72
-#define LOG_ROWS    12u
-#define LOG_ROW_Y0  47
-#define LOG_ROW_DY  12
-#define LOG_COLS    39
-#define LOG_PAGE    6u
 
 static const int k_pad_x[4] = { 6, 84, 164, 242 };
-
-static u32 log_max_scroll(void) {
-    u32 n = ctr_log_count();
-    return n > LOG_ROWS ? (n - LOG_ROWS) : 0u;
-}
-
-static void log_scroll_by(CtrUiState *ui, s32 delta) {
-    s32 s = (s32)ui->log_scroll + delta;
-    if (s < 0) {
-        s = 0;
-    }
-    u32 max_s = log_max_scroll();
-    ui->log_scroll = ((u32)s > max_s) ? max_s : (u32)s;
-}
 
 CtrUiAction ctr_ui_update(CtrUiState *ui, PsxSystem *sys, const CtrHwInfo *hw,
                           u32 keys_down, u32 keys_held, const touchPosition *touch) {
@@ -441,63 +422,38 @@ CtrUiAction ctr_ui_update(CtrUiState *ui, PsxSystem *sys, const CtrHwInfo *hw,
 
     /* Tab 3: Quick Controls */
     if (ui->active_tab == CTR_UI_TAB_CTRL && tapped) {
-        /* These work without a running game */
+        /* Works with or without a running game */
         if (hit_rect(tx, ty, 8, 182, 148, 20)) {
-            return CTR_UI_TOGGLE_BIOS_MODE;
+            return CTR_UI_TOGGLE_LOG_FILE;
         }
         if (hit_rect(tx, ty, 164, 182, 148, 20)) {
+            return CTR_UI_CYCLE_TELEMETRY;
+        }
+        if (hit_rect(tx, ty, 8, 159, 148, 20)) {
+            return CTR_UI_TOGGLE_BIOS_MODE;
+        }
+        if (hit_rect(tx, ty, 164, 159, 148, 20)) {
             return CTR_UI_TOGGLE_CD_BOOT;
         }
         for (u8 s = 0u; s < 4u; s++) {
-            if (hit_rect(tx, ty, 8 + (int)s * 78, 102, 72, 22)) {
+            if (hit_rect(tx, ty, 8 + (int)s * 78, 89, 72, 20)) {
                 ui->state_slot = s;
                 return CTR_UI_NONE;
             }
         }
-        if (hit_rect(tx, ty, 164, 156, 148, 22)) {
+        if (hit_rect(tx, ty, 164, 136, 148, 20)) {
             ui->active_tab = CTR_UI_TAB_ROMS;
             return CTR_UI_OPEN_BROWSER;
         }
         if (sys) {
-            if (hit_rect(tx, ty, 8, 46, 148, 24))    return CTR_UI_TOGGLE_GPU;
-            if (hit_rect(tx, ty, 164, 46, 148, 24))  return CTR_UI_CYCLE_SCALE;
-            if (hit_rect(tx, ty, 8, 74, 148, 24))    return CTR_UI_CYCLE_FRAMESKIP;
-            if (hit_rect(tx, ty, 164, 74, 148, 24))  return CTR_UI_TOGGLE_REVERB;
-            if (hit_rect(tx, ty, 8, 128, 148, 24))   return CTR_UI_SAVE_STATE;
-            if (hit_rect(tx, ty, 164, 128, 148, 24)) return CTR_UI_LOAD_STATE;
-            if (hit_rect(tx, ty, 8, 156, 148, 22))   return CTR_UI_RESET_SYSTEM;
+            if (hit_rect(tx, ty, 8, 43, 148, 20))    return CTR_UI_TOGGLE_GPU;
+            if (hit_rect(tx, ty, 164, 43, 148, 20))  return CTR_UI_CYCLE_SCALE;
+            if (hit_rect(tx, ty, 8, 66, 148, 20))    return CTR_UI_CYCLE_FRAMESKIP;
+            if (hit_rect(tx, ty, 164, 66, 148, 20))  return CTR_UI_TOGGLE_REVERB;
+            if (hit_rect(tx, ty, 8, 112, 148, 21))   return CTR_UI_SAVE_STATE;
+            if (hit_rect(tx, ty, 164, 112, 148, 21)) return CTR_UI_LOAD_STATE;
+            if (hit_rect(tx, ty, 8, 136, 148, 20))   return CTR_UI_RESET_SYSTEM;
         }
-        return CTR_UI_NONE;
-    }
-
-    /* Tab 4: Log viewer (usable with or without a game) */
-    if (ui->active_tab == CTR_UI_TAB_LOG) {
-        /* D-Pad scrolls only while no game runs: with a game it belongs to the PS1 pad. */
-        if (!ui->game_loaded) {
-            if (keys_down & KEY_DUP)    log_scroll_by(ui, 1);
-            if (keys_down & KEY_DDOWN)  log_scroll_by(ui, -1);
-            if (keys_down & KEY_DLEFT)  log_scroll_by(ui, (s32)LOG_ROWS);
-            if (keys_down & KEY_DRIGHT) log_scroll_by(ui, -(s32)LOG_ROWS);
-        }
-        if (tapped) {
-            if (hit_rect(tx, ty, k_pad_x[0], PAD_Y, PAD_W, PAD_H)) {
-                if (ctr_log_dump(CTR_LOG_DUMP_PATH)) {
-                    ctr_ui_set_status(ui, "Saved " CTR_LOG_DUMP_PATH);
-                    plat_log("[ui] log dumped to %s\n", CTR_LOG_DUMP_PATH);
-                } else {
-                    ctr_ui_set_status(ui, "Log dump failed (SD card?)");
-                }
-            } else if (hit_rect(tx, ty, k_pad_x[1], PAD_Y, PAD_W, PAD_H)) {
-                ctr_log_clear();
-                ui->log_scroll = 0u;
-                ctr_ui_set_status(ui, "Log cleared (SD log file kept)");
-            } else if (hit_rect(tx, ty, k_pad_x[2], PAD_Y, PAD_W, PAD_H)) {
-                log_scroll_by(ui, (s32)LOG_PAGE);
-            } else if (hit_rect(tx, ty, k_pad_x[3], PAD_Y, PAD_W, PAD_H)) {
-                log_scroll_by(ui, -(s32)LOG_PAGE);
-            }
-        }
-        log_scroll_by(ui, 0); /* re-clamp after ring changes */
         return CTR_UI_NONE;
     }
 
@@ -546,7 +502,7 @@ void ctr_ui_render(const CtrUiState *ui, const PsxSystem *sys, const CtrHwInfo *
 
     /* Tab Bar */
     static const char *const k_tab_labels[CTR_UI_TAB_COUNT] = {
-        "1:ROMS", "2:HUD", "3:CTRL", "4:LOG"
+        "1:ROMS", "2:HUD", "3:CTRL"
     };
     for (u32 t = 0u; t < CTR_UI_TAB_COUNT; t++) {
         fb_draw_button(fb, TAB_X0 + (int)t * TAB_PITCH, 20, TAB_BTN_W, 19, k_tab_labels[t],
@@ -573,7 +529,7 @@ void ctr_ui_render(const CtrUiState *ui, const PsxSystem *sys, const CtrHwInfo *
             }
             fb_draw_text(fb, 16, 136, "Optional: SCPH*.BIN in", COL_DIM, 36);
             fb_draw_text(fb, 16, 152, "  sdmc:/psx3ds/bios/", COL_TEXT, 36);
-            fb_draw_text(fb, 16, 172, "SELECT: next tab  4:LOG = debug log", COL_DIM, 36);
+            fb_draw_text(fb, 16, 172, "SELECT: next tab  3:CTRL = settings", COL_DIM, 36);
         } else {
             for (u32 i = 0u; i < 10u && (ui->rom_scroll + i) < ui->rom_count; i++) {
                 u32 idx = ui->rom_scroll + i;
@@ -695,7 +651,7 @@ void ctr_ui_render(const CtrUiState *ui, const PsxSystem *sys, const CtrHwInfo *
         fb_draw_button(fb, k_pad_x[1], PAD_Y, PAD_W, PAD_H, "L3", (ui->touch_extra_buttons & 0x0002u) != 0u);
         fb_draw_button(fb, k_pad_x[2], PAD_Y, PAD_W, PAD_H, "R3", (ui->touch_extra_buttons & 0x0004u) != 0u);
         fb_draw_button(fb, k_pad_x[3], PAD_Y, PAD_W, PAD_H, "R2", (ui->touch_extra_buttons & 0x0200u) != 0u);
-    } else if (ui->active_tab == CTR_UI_TAB_CTRL) {
+    } else {
         /* Tab 3: Touch & D-Pad Quick Controls */
         char gpu_lbl[24];
         char scl_lbl[24];
@@ -715,76 +671,42 @@ void ctr_ui_render(const CtrUiState *ui, const PsxSystem *sys, const CtrHwInfo *
         snprintf(rev_lbl, sizeof(rev_lbl), "Reverb: %s",
                  (sys && sys->cfg.spu_reverb) ? "ON" : "OFF");
 
-        fb_draw_button(fb, 8,   46, 148, 24, gpu_lbl, is_hw);
-        fb_draw_button(fb, 164, 46, 148, 24, scl_lbl, false);
-        fb_draw_button(fb, 8,   74, 148, 24, skp_lbl, false);
-        fb_draw_button(fb, 164, 74, 148, 24, rev_lbl, sys && sys->cfg.spu_reverb);
+        fb_draw_button(fb, 8,   43, 148, 20, gpu_lbl, is_hw);
+        fb_draw_button(fb, 164, 43, 148, 20, scl_lbl, false);
+        fb_draw_button(fb, 8,   66, 148, 20, skp_lbl, false);
+        fb_draw_button(fb, 164, 66, 148, 20, rev_lbl, sys && sys->cfg.spu_reverb);
 
         for (u8 s = 0u; s < 4u; s++) {
             char sl[16];
             snprintf(sl, sizeof(sl), "Slot %u", (unsigned)s);
-            fb_draw_button(fb, 8 + (int)s * 78, 102, 72, 22, sl, ui->state_slot == s);
+            fb_draw_button(fb, 8 + (int)s * 78, 89, 72, 20, sl, ui->state_slot == s);
         }
 
-        fb_draw_button(fb, 8,   128, 148, 24, "Save State", false);
-        fb_draw_button(fb, 164, 128, 148, 24, "Load State", false);
-        fb_draw_button(fb, 8,   156, 148, 22, "Reset PS1",  false);
-        fb_draw_button(fb, 164, 156, 148, 22, "Load Game",  false);
+        fb_draw_button(fb, 8,   112, 148, 21, "Save State", false);
+        fb_draw_button(fb, 164, 112, 148, 21, "Load State", false);
+        fb_draw_button(fb, 8,   136, 148, 20, "Reset PS1",  false);
+        fb_draw_button(fb, 164, 136, 148, 20, "Load Game",  false);
         /* Both apply on next boot/reset; CD Boot only matters with a real/OpenBIOS BIOS */
-        fb_draw_button(fb, 8,   182, 148, 20,
+        fb_draw_button(fb, 8,   159, 148, 20,
                        ui->bios_mode == CTR_BIOS_MODE_HLE ? "BIOS: HLE Direct" : "BIOS:Auto/OpenBIOS",
                        ui->bios_mode == CTR_BIOS_MODE_HLE);
-        fb_draw_button(fb, 164, 182, 148, 20,
+        fb_draw_button(fb, 164, 159, 148, 20,
                        ui->cd_fast_boot ? "CD Boot: Fast" : "CD Boot: Native",
                        ui->cd_fast_boot);
+
+        bool log_on = ctr_log_file_enabled();
+        CtrTelemMode tmode = ctr_telemetry_get_mode();
+        const char *telem_lbl = (tmode == CTR_TELEM_UDP_FILE)
+                                    ? "Telem: UDP+File"
+                                    : ((tmode == CTR_TELEM_FILE) ? "Telem: File" : "Telem: OFF");
+        fb_draw_button(fb, 8,   182, 148, 20, log_on ? "Log File: ON" : "Log File: OFF", log_on);
+        fb_draw_button(fb, 164, 182, 148, 20, telem_lbl, tmode != CTR_TELEM_OFF);
 
         /* Old-3DS Touch L2/L3/R3/R2 Virtual Pads */
         fb_draw_button(fb, k_pad_x[0], PAD_Y, PAD_W, PAD_H, "L2", (ui->touch_extra_buttons & 0x0100u) != 0u);
         fb_draw_button(fb, k_pad_x[1], PAD_Y, PAD_W, PAD_H, "L3", (ui->touch_extra_buttons & 0x0002u) != 0u);
         fb_draw_button(fb, k_pad_x[2], PAD_Y, PAD_W, PAD_H, "R3", (ui->touch_extra_buttons & 0x0004u) != 0u);
         fb_draw_button(fb, k_pad_x[3], PAD_Y, PAD_W, PAD_H, "R2", (ui->touch_extra_buttons & 0x0200u) != 0u);
-    } else {
-        /* Tab 4: on-screen log (newest at the bottom) */
-        fb_fill_rect(fb, 2, 44, 316, 148, COL_CARD);
-        fb_draw_border(fb, 2, 44, 316, 148, COL_BORDER);
-
-        u32 n = ctr_log_count();
-        u32 max_s = n > LOG_ROWS ? (n - LOG_ROWS) : 0u;
-        u32 scroll = ui->log_scroll > max_s ? max_s : ui->log_scroll;
-        u32 first = n > LOG_ROWS ? (n - LOG_ROWS - scroll) : 0u;
-        if (n == 0u) {
-            fb_draw_text(fb, 8, LOG_ROW_Y0, "(log empty)", COL_DIM, LOG_COLS);
-        }
-        for (u32 i = 0u; i < LOG_ROWS && first + i < n; i++) {
-            char line[48];
-            (void)ctr_log_get(first + i, line, (u32)sizeof(line));
-            u32 col = COL_TEXT;
-            if (strncmp(line, "[tty]", 5) == 0) {
-                col = COL_ACCENT;
-            } else if (strstr(line, "fail") || strstr(line, "FAIL") || strstr(line, "rror") ||
-                       strstr(line, "ERR") || strstr(line, "rc=-")) {
-                col = COL_WARN;
-            } else if (strncmp(line, "[boot]", 6) == 0 || strncmp(line, "[cdboot]", 8) == 0 ||
-                       strncmp(line, "[bios]", 6) == 0 || strncmp(line, "[audio_ndsp]", 12) == 0) {
-                col = COL_OK;
-            }
-            fb_draw_text(fb, 4, LOG_ROW_Y0 + (int)i * LOG_ROW_DY, line, col, LOG_COLS);
-        }
-
-        if (ui->status_timer > 0u) {
-            fb_printf(fb, 4, 196, COL_ACCENT, "%.39s", ui->status_msg);
-        } else if (scroll > 0u) {
-            fb_printf(fb, 4, 196, COL_WARN, "Scrolled up %u of %u lines", (unsigned)scroll,
-                      (unsigned)n);
-        } else {
-            fb_printf(fb, 4, 196, COL_DIM, "%u lines  %s", (unsigned)n,
-                      ui->game_loaded ? "Up/Down buttons scroll" : "D-Pad/Up/Down scroll");
-        }
-
-        fb_draw_button(fb, k_pad_x[0], PAD_Y, PAD_W, PAD_H, "Dump Log", false);
-        fb_draw_button(fb, k_pad_x[1], PAD_Y, PAD_W, PAD_H, "Clear", false);
-        fb_draw_button(fb, k_pad_x[2], PAD_Y, PAD_W, PAD_H, "Up", false);
-        fb_draw_button(fb, k_pad_x[3], PAD_Y, PAD_W, PAD_H, "Down", false);
     }
 
     GSPGPU_FlushDataCache(fb, UI_W * UI_H * 3u);

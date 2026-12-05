@@ -18,18 +18,29 @@
 #define CTR_TELEM_JSONL_PATH    "sdmc:/psx3ds/telemetry.jsonl"
 #define CTR_TELEM_SOC_BUF_N3DS  0x100000u
 #define CTR_TELEM_SOC_BUF_O3DS  0x40000u
+#define CTR_TELEM_FBUF_N3DS     0x40000u
+#define CTR_TELEM_FBUF_O3DS     0x8000u
 #define CTR_TELEM_DEFAULT_PORT  9333u
-#define CTR_TELEM_DEFAULT_INTV  30u
+#define CTR_TELEM_DEFAULT_INTV  15u
 
 static bool               g_active = false;
-static bool               g_send_logs = true;
+static CtrTelemMode       g_mode = CTR_TELEM_OFF;
+static char               g_cfg_host[64] = { 0 };
+static struct in_addr     g_cfg_dst_addr;
+static bool               g_has_udp_host = false;
+static u32                g_cfg_port = CTR_TELEM_DEFAULT_PORT;
+static u32                g_cfg_interval = CTR_TELEM_DEFAULT_INTV;
+static bool               g_cfg_send_logs = false;
+static bool               g_cfg_log_file = false;
+
+static bool               g_send_logs = false;
 static bool               g_ac_inited = false;
-static bool               g_file_enabled = false;
 static u32                g_interval = CTR_TELEM_DEFAULT_INTV;
 static int                g_sock = -1;
 static u32               *g_soc_buf = NULL;
 static FILE              *g_telem_fp = NULL;
-static char               g_file_buf[16384];
+static char              *g_file_buf_dyn = NULL;
+static char               g_file_buf_fallback[16384];
 static struct sockaddr_in g_dst;
 static u64                g_t0_us = 0ULL;
 static u32                g_seq = 0u;
@@ -138,188 +149,42 @@ static void reset_window(u64 now_us) {
     g_max_aud_p_us = 0u;
 }
 
-bool ctr_telemetry_init(const CtrHwInfo *hw) {
-    if (g_active) {
+static bool parse_bool_val(const char *val, bool default_val) {
+    if (strcmp(val, "1") == 0 || strcmp(val, "true") == 0 || strcmp(val, "on") == 0) {
         return true;
     }
-    FILE *fp = fopen(CTR_TELEM_CFG_PATH, "r");
-    if (!fp) {
+    if (strcmp(val, "0") == 0 || strcmp(val, "false") == 0 || strcmp(val, "off") == 0) {
         return false;
     }
+    return default_val;
+}
 
-    char host[64] = { 0 };
-    u32  port = CTR_TELEM_DEFAULT_PORT;
-    u32  interval = CTR_TELEM_DEFAULT_INTV;
-    bool send_logs = true;
-    bool file_enabled = false;
-    bool enabled = false;
-
-    char line[256];
-    while (fgets(line, sizeof(line), fp) != NULL) {
-        char *p = trim_ws(line);
-        if (*p == '\0' || *p == '#') {
-            continue;
-        }
-        char *eq = strchr(p, '=');
-        if (!eq) {
-            continue;
-        }
-        *eq = '\0';
-        char *key = trim_ws(p);
-        char *val = trim_ws(eq + 1);
-
-        if (strcmp(key, "host") == 0) {
-            snprintf(host, sizeof(host), "%s", val);
-        } else if (strcmp(key, "port") == 0) {
-            unsigned long pv = strtoul(val, NULL, 10);
-            if (pv >= 1ul && pv <= 65535ul) {
-                port = (u32)pv;
-            }
-        } else if (strcmp(key, "interval") == 0) {
-            unsigned long iv = strtoul(val, NULL, 10);
-            if (iv >= 1ul && iv <= 600ul) {
-                interval = (u32)iv;
-            }
-        } else if (strcmp(key, "logs") == 0) {
-            send_logs = (strcmp(val, "0") != 0 && strcmp(val, "false") != 0 &&
-                         strcmp(val, "off") != 0);
-        } else if (strcmp(key, "file") == 0) {
-            file_enabled = (strcmp(val, "1") == 0 || strcmp(val, "true") == 0 ||
-                            strcmp(val, "on") == 0);
-        } else if (strcmp(key, "enabled") == 0) {
-            enabled = (strcmp(val, "1") == 0 || strcmp(val, "true") == 0 ||
-                       strcmp(val, "on") == 0);
-        }
-    }
-    fclose(fp);
-
-    if (!enabled || host[0] == '\0') {
+static bool telem_open_file(const CtrHwInfo *hw) {
+    (void)plat_mkdir_p("sdmc:/psx3ds");
+    g_telem_fp = fopen(CTR_TELEM_JSONL_PATH, "w");
+    if (!g_telem_fp) {
+        plat_log("[telemetry] warn: failed to open %s\n", CTR_TELEM_JSONL_PATH);
         return false;
     }
-
-    struct in_addr dst_addr;
-    if (inet_aton(host, &dst_addr) == 0) {
-        plat_log("[telemetry] invalid host '%s' in %s\n", host, CTR_TELEM_CFG_PATH);
-        return false;
-    }
-
-    Result ac_rc = acInit();
-    g_ac_inited = R_SUCCEEDED(ac_rc);
-    u32 wifi_st = 0u;
-    u32 wifi_ap = 0u;
-    if (g_ac_inited) {
-        (void)ACU_GetStatus(&wifi_st);
-        (void)ACU_GetWifiStatus(&wifi_ap);
+    u32 fbuf_bytes = (hw && hw->is_n3ds) ? CTR_TELEM_FBUF_N3DS : CTR_TELEM_FBUF_O3DS;
+    g_file_buf_dyn = (char *)malloc(fbuf_bytes);
+    if (g_file_buf_dyn) {
+        (void)setvbuf(g_telem_fp, g_file_buf_dyn, _IOFBF, fbuf_bytes);
     } else {
-        plat_log("[telemetry] acInit failed (0x%08X)\n", (unsigned)ac_rc);
+        (void)setvbuf(g_telem_fp, g_file_buf_fallback, _IOFBF, sizeof(g_file_buf_fallback));
     }
-
-    u32 soc_buf_bytes = (hw && hw->is_n3ds) ? CTR_TELEM_SOC_BUF_N3DS : CTR_TELEM_SOC_BUF_O3DS;
-    g_soc_buf = (u32 *)memalign(0x1000u, soc_buf_bytes);
-    if (!g_soc_buf) {
-        if (g_ac_inited) {
-            acExit();
-            g_ac_inited = false;
-        }
-        plat_log("[telemetry] failed to allocate %u KiB soc buffer\n",
-                 (unsigned)(soc_buf_bytes >> 10));
-        return false;
-    }
-
-    Result rc = socInit(g_soc_buf, soc_buf_bytes);
-    if (R_FAILED(rc)) {
-        free(g_soc_buf);
-        g_soc_buf = NULL;
-        if (g_ac_inited) {
-            acExit();
-            g_ac_inited = false;
-        }
-        plat_log("[telemetry] socInit failed (0x%08X)\n", (unsigned)rc);
-        return false;
-    }
-
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) {
-        int sock_err = errno;
-        (void)socExit();
-        free(g_soc_buf);
-        g_soc_buf = NULL;
-        if (g_ac_inited) {
-            acExit();
-            g_ac_inited = false;
-        }
-        plat_log("[telemetry] UDP socket() failed (errno=%d)\n", sock_err);
-        return false;
-    }
-
-    struct sockaddr_in local_addr;
-    memset(&local_addr, 0, sizeof(local_addr));
-    local_addr.sin_family = AF_INET;
-    local_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    local_addr.sin_port = htons(0);
-    if (bind(fd, (const struct sockaddr *)&local_addr, sizeof(local_addr)) < 0) {
-        plat_log("[telemetry] warn: UDP bind(0) failed (errno=%d)\n", errno);
-    }
-
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
-        plat_log("[telemetry] warn: fcntl(O_NONBLOCK) failed (errno=%d)\n", errno);
-    }
-
-    memset(&g_dst, 0, sizeof(g_dst));
-    g_dst.sin_family = AF_INET;
-    g_dst.sin_port = htons((uint16_t)port);
-    g_dst.sin_addr = dst_addr;
-
-    g_sock = fd;
-    g_interval = interval;
-    g_send_logs = send_logs;
-    g_file_enabled = file_enabled;
-    g_tx_ok = 0u;
-    g_tx_err = 0u;
-    g_first_err = 0;
-    g_last_err = 0;
-    g_t0_us = plat_time_us();
-    g_seq = 0u;
-    reset_window(g_t0_us);
-
-    if (g_file_enabled) {
-        g_telem_fp = fopen(CTR_TELEM_JSONL_PATH, "w");
-        if (g_telem_fp) {
-            (void)setvbuf(g_telem_fp, g_file_buf, _IOFBF, sizeof(g_file_buf));
-        } else {
-            plat_log("[telemetry] warn: failed to open %s\n", CTR_TELEM_JSONL_PATH);
-        }
-    }
-
-    __atomic_store_n(&g_active, true, __ATOMIC_RELEASE);
-
-    char hello[256];
-    int hlen = snprintf(
-        hello, sizeof(hello),
-        "{\"type\":\"hello\",\"ver\":\"%s\",\"n3ds\":%d,\"mhz\":%u,\"interval\":%u,\"logs\":%d}\n",
-        PSX3DS_VERSION_STR, hw ? (int)hw->is_n3ds : 0, hw ? (unsigned)hw->cpu_mhz : 0u,
-        (unsigned)g_interval, (int)g_send_logs);
-    if (hlen > 0) {
-        if (hlen >= (int)sizeof(hello)) hlen = (int)sizeof(hello) - 1;
-        send_packet_nonblock(hello, hlen, false, true, true);
-    }
-
-    struct in_addr local_ip;
-    local_ip.s_addr = (in_addr_t)gethostid();
-    char self_ip[32];
-    snprintf(self_ip, sizeof(self_ip), "%s", inet_ntoa(local_ip));
-
-    plat_log("[telemetry] UDP -> %s:%u (self=%s wifi=%u/%u hello_ok=%u err=%u errno=%d file=%d)\n",
-             host, (unsigned)port, self_ip, (unsigned)wifi_st, (unsigned)wifi_ap,
-             (unsigned)g_tx_ok, (unsigned)g_tx_err, g_first_err,
-             g_telem_fp ? 1 : 0);
     return true;
 }
 
-void ctr_telemetry_shutdown(void) {
+static void telem_stop_internal(PsxSystem *sys, bool log_summary) {
     bool had_buf = (g_soc_buf != NULL);
     bool was_active = __atomic_exchange_n(&g_active, false, __ATOMIC_ACQ_REL);
+    CtrTelemMode prev_mode = g_mode;
+    g_mode = CTR_TELEM_OFF;
+
+    if (sys) {
+        sys->bus.srd_prof_enabled = false;
+    }
 
     LightLock_Lock(&g_tx_lock);
     u32 tx_ok = g_tx_ok;
@@ -334,11 +199,15 @@ void ctr_telemetry_shutdown(void) {
         (void)fclose(g_telem_fp);
         g_telem_fp = NULL;
     }
+    if (g_file_buf_dyn) {
+        free(g_file_buf_dyn);
+        g_file_buf_dyn = NULL;
+    }
     LightLock_Unlock(&g_tx_lock);
 
-    if (was_active) {
-        plat_log("[telemetry] shutdown tx_ok=%u tx_err=%u last_errno=%d\n",
-                 (unsigned)tx_ok, (unsigned)tx_err, last_err);
+    if (was_active && log_summary) {
+        plat_log("[telemetry] stopped mode=%d tx_ok=%u tx_err=%u last_errno=%d\n",
+                 (int)prev_mode, (unsigned)tx_ok, (unsigned)tx_err, last_err);
     }
 
     if (had_buf) {
@@ -352,8 +221,257 @@ void ctr_telemetry_shutdown(void) {
     }
 }
 
+bool ctr_telemetry_init(const CtrHwInfo *hw) {
+    g_cfg_host[0] = '\0';
+    g_has_udp_host = false;
+    g_cfg_port = CTR_TELEM_DEFAULT_PORT;
+    g_cfg_interval = CTR_TELEM_DEFAULT_INTV;
+    g_cfg_send_logs = false;
+    g_cfg_log_file = false;
+
+    bool file_enabled = false;
+    bool enabled = false;
+
+    FILE *fp = fopen(CTR_TELEM_CFG_PATH, "r");
+    if (fp) {
+        char line[256];
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            char *p = trim_ws(line);
+            if (*p == '\0' || *p == '#') {
+                continue;
+            }
+            char *eq = strchr(p, '=');
+            if (!eq) {
+                continue;
+            }
+            *eq = '\0';
+            char *key = trim_ws(p);
+            char *val = trim_ws(eq + 1);
+
+            if (strcmp(key, "host") == 0) {
+                snprintf(g_cfg_host, sizeof(g_cfg_host), "%s", val);
+            } else if (strcmp(key, "port") == 0) {
+                unsigned long pv = strtoul(val, NULL, 10);
+                if (pv >= 1ul && pv <= 65535ul) {
+                    g_cfg_port = (u32)pv;
+                }
+            } else if (strcmp(key, "interval") == 0) {
+                unsigned long iv = strtoul(val, NULL, 10);
+                if (iv >= 1ul && iv <= 600ul) {
+                    g_cfg_interval = (u32)iv;
+                }
+            } else if (strcmp(key, "logs") == 0) {
+                g_cfg_send_logs = parse_bool_val(val, false);
+            } else if (strcmp(key, "file") == 0) {
+                file_enabled = parse_bool_val(val, false);
+            } else if (strcmp(key, "enabled") == 0) {
+                enabled = parse_bool_val(val, false);
+            } else if (strcmp(key, "log_file") == 0) {
+                g_cfg_log_file = parse_bool_val(val, false);
+            }
+        }
+        fclose(fp);
+    }
+
+    if (g_cfg_host[0] != '\0') {
+        if (inet_aton(g_cfg_host, &g_cfg_dst_addr) != 0) {
+            g_has_udp_host = true;
+        } else {
+            plat_log("[telemetry] invalid host '%s' in %s\n", g_cfg_host, CTR_TELEM_CFG_PATH);
+        }
+    }
+
+    ctr_log_set_file_enabled(g_cfg_log_file);
+
+    CtrTelemMode init_mode = CTR_TELEM_OFF;
+    if (enabled && g_has_udp_host) {
+        init_mode = CTR_TELEM_UDP_FILE;
+    } else if (file_enabled) {
+        init_mode = CTR_TELEM_FILE;
+    }
+
+    if (init_mode == CTR_TELEM_OFF) {
+        return false;
+    }
+    return ctr_telemetry_set_mode(init_mode, NULL, hw, NULL);
+}
+
+void ctr_telemetry_shutdown(void) {
+    telem_stop_internal(NULL, true);
+}
+
 bool ctr_telemetry_active(void) {
     return __atomic_load_n(&g_active, __ATOMIC_ACQUIRE);
+}
+
+CtrTelemMode ctr_telemetry_get_mode(void) {
+    return g_mode;
+}
+
+bool ctr_telemetry_has_udp_host(void) {
+    return g_has_udp_host;
+}
+
+void ctr_telemetry_flush(void) {
+    LightLock_Lock(&g_tx_lock);
+    if (g_telem_fp) {
+        (void)fflush(g_telem_fp);
+    }
+    LightLock_Unlock(&g_tx_lock);
+}
+
+bool ctr_telemetry_save_prefs(bool log_file_on, CtrTelemMode mode) {
+    g_cfg_log_file = log_file_on;
+    (void)plat_mkdir_p("sdmc:/psx3ds");
+    FILE *fp = fopen(CTR_TELEM_CFG_PATH, "w");
+    if (!fp) {
+        return false;
+    }
+    int udp_on = (mode == CTR_TELEM_UDP_FILE) ? 1 : 0;
+    int file_on = (mode == CTR_TELEM_FILE || mode == CTR_TELEM_UDP_FILE) ? 1 : 0;
+    fprintf(fp, "enabled=%d\n", udp_on);
+    fprintf(fp, "file=%d\n", file_on);
+    fprintf(fp, "log_file=%d\n", log_file_on ? 1 : 0);
+    if (g_cfg_host[0] != '\0') {
+        fprintf(fp, "host=%s\n", g_cfg_host);
+    }
+    fprintf(fp, "port=%u\n", (unsigned)g_cfg_port);
+    fprintf(fp, "interval=%u\n", (unsigned)g_cfg_interval);
+    fprintf(fp, "logs=%d\n", g_cfg_send_logs ? 1 : 0);
+    return fclose(fp) == 0;
+}
+
+bool ctr_telemetry_set_mode(CtrTelemMode mode, PsxSystem *sys,
+                            const CtrHwInfo *hw, const char *game_path) {
+    if (mode == g_mode && (mode == CTR_TELEM_OFF || ctr_telemetry_active())) {
+        return true;
+    }
+
+    telem_stop_internal(sys, g_mode != CTR_TELEM_OFF);
+    if (mode == CTR_TELEM_OFF) {
+        return true;
+    }
+    if (mode == CTR_TELEM_UDP_FILE && !g_has_udp_host) {
+        return false;
+    }
+
+    u32 wifi_st = 0u;
+    u32 wifi_ap = 0u;
+    if (mode == CTR_TELEM_UDP_FILE) {
+        Result ac_rc = acInit();
+        g_ac_inited = R_SUCCEEDED(ac_rc);
+        if (g_ac_inited) {
+            (void)ACU_GetStatus(&wifi_st);
+            (void)ACU_GetWifiStatus(&wifi_ap);
+        } else {
+            plat_log("[telemetry] acInit failed (0x%08X)\n", (unsigned)ac_rc);
+        }
+
+        u32 soc_buf_bytes = (hw && hw->is_n3ds) ? CTR_TELEM_SOC_BUF_N3DS : CTR_TELEM_SOC_BUF_O3DS;
+        g_soc_buf = (u32 *)memalign(0x1000u, soc_buf_bytes);
+        if (!g_soc_buf) {
+            if (g_ac_inited) {
+                acExit();
+                g_ac_inited = false;
+            }
+            plat_log("[telemetry] failed to allocate %u KiB soc buffer\n",
+                     (unsigned)(soc_buf_bytes >> 10));
+            return false;
+        }
+
+        Result rc = socInit(g_soc_buf, soc_buf_bytes);
+        if (R_FAILED(rc)) {
+            free(g_soc_buf);
+            g_soc_buf = NULL;
+            if (g_ac_inited) {
+                acExit();
+                g_ac_inited = false;
+            }
+            plat_log("[telemetry] socInit failed (0x%08X)\n", (unsigned)rc);
+            return false;
+        }
+
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd < 0) {
+            int sock_err = errno;
+            (void)socExit();
+            free(g_soc_buf);
+            g_soc_buf = NULL;
+            if (g_ac_inited) {
+                acExit();
+                g_ac_inited = false;
+            }
+            plat_log("[telemetry] UDP socket() failed (errno=%d)\n", sock_err);
+            return false;
+        }
+
+        struct sockaddr_in local_addr;
+        memset(&local_addr, 0, sizeof(local_addr));
+        local_addr.sin_family = AF_INET;
+        local_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        local_addr.sin_port = htons(0);
+        if (bind(fd, (const struct sockaddr *)&local_addr, sizeof(local_addr)) < 0) {
+            plat_log("[telemetry] warn: UDP bind(0) failed (errno=%d)\n", errno);
+        }
+
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+            plat_log("[telemetry] warn: fcntl(O_NONBLOCK) failed (errno=%d)\n", errno);
+        }
+
+        memset(&g_dst, 0, sizeof(g_dst));
+        g_dst.sin_family = AF_INET;
+        g_dst.sin_port = htons((uint16_t)g_cfg_port);
+        g_dst.sin_addr = g_cfg_dst_addr;
+        g_sock = fd;
+    }
+
+    if (!telem_open_file(hw) && mode == CTR_TELEM_FILE) {
+        telem_stop_internal(sys, false);
+        return false;
+    }
+
+    g_mode = mode;
+    g_interval = g_cfg_interval;
+    g_send_logs = (mode == CTR_TELEM_UDP_FILE) && g_cfg_send_logs;
+    g_tx_ok = 0u;
+    g_tx_err = 0u;
+    g_first_err = 0;
+    g_last_err = 0;
+    g_t0_us = plat_time_us();
+    g_seq = 0u;
+    reset_window(g_t0_us);
+
+    __atomic_store_n(&g_active, true, __ATOMIC_RELEASE);
+
+    char hello[256];
+    int hlen = snprintf(
+        hello, sizeof(hello),
+        "{\"type\":\"hello\",\"ver\":\"%s\",\"n3ds\":%d,\"mhz\":%u,\"interval\":%u,\"logs\":%d}\n",
+        PSX3DS_VERSION_STR, hw ? (int)hw->is_n3ds : 0, hw ? (unsigned)hw->cpu_mhz : 0u,
+        (unsigned)g_interval, (int)g_send_logs);
+    if (hlen > 0) {
+        if (hlen >= (int)sizeof(hello)) hlen = (int)sizeof(hello) - 1;
+        send_packet_nonblock(hello, hlen, false, true, false);
+    }
+
+    if (mode == CTR_TELEM_UDP_FILE) {
+        struct in_addr local_ip;
+        local_ip.s_addr = (in_addr_t)gethostid();
+        char self_ip[32];
+        snprintf(self_ip, sizeof(self_ip), "%s", inet_ntoa(local_ip));
+        plat_log("[telemetry] UDP+File -> %s:%u (self=%s wifi=%u/%u hello_ok=%u err=%u file=%d)\n",
+                 g_cfg_host, (unsigned)g_cfg_port, self_ip, (unsigned)wifi_st, (unsigned)wifi_ap,
+                 (unsigned)g_tx_ok, (unsigned)g_tx_err, g_telem_fp ? 1 : 0);
+    } else {
+        plat_log("[telemetry] File -> %s (interval=%u)\n", CTR_TELEM_JSONL_PATH,
+                 (unsigned)g_interval);
+    }
+
+    if (sys) {
+        ctr_telemetry_on_boot(sys, hw, game_path);
+    }
+    return true;
 }
 
 static const char *telem_cpu_str(u32 mode) {
@@ -405,7 +523,7 @@ void ctr_telemetry_on_boot(PsxSystem *sys, const CtrHwInfo *hw, const char *game
         (int)sys->spu.async_mode, (int)sys->cfg.spu_reverb, (unsigned)sys->gpu.disp.pal);
     if (n > 0) {
         if (n >= (int)sizeof(pkt)) n = (int)sizeof(pkt) - 1;
-        send_packet_nonblock(pkt, n, false, true, true);
+        send_packet_nonblock(pkt, n, false, true, false);
     }
 }
 
@@ -519,7 +637,7 @@ void ctr_telemetry_frame(PsxSystem *sys, const CtrHwInfo *hw) {
 
     if (plen > 0) {
         if (plen >= (int)sizeof(pkt)) plen = (int)sizeof(pkt) - 1;
-        send_packet_nonblock(pkt, plen, false, true, (g_seq % 10u) == 0u);
+        send_packet_nonblock(pkt, plen, false, true, false);
     }
 
     if ((g_seq % 4u) == 0u) {

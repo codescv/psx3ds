@@ -124,7 +124,7 @@ typedef struct CtrAutorunCfg {
     char ppm[256];
     char bottom_ppm[256]; /* optional 320x240 bottom-screen (UI) capture */
     bool fast_boot;       /* cfg.cd_fast_boot: sideload disc EXE instead of native BIOS CD boot */
-    u32  ui_tab;          /* 1..4 = bottom tab shown during autorun (default 2:HUD) */
+    u32  ui_tab;          /* 1..3 = bottom tab shown during autorun (default 2:HUD) */
     char json[256];
     char tty[256];
     char done[256];
@@ -247,7 +247,7 @@ static void format_savestate_path(char *out, size_t cap, const char *boot_path, 
     snprintf(out, cap, "sdmc:/psx3ds/saves/%s_slot%u.st", stem, (unsigned)slot);
 }
 
-/* Guest TTY (BIOS putchar / printf) -> on-screen LOG tab + sdmc:/psx3ds/psx3ds.log */
+/* Guest TTY (BIOS putchar / printf) -> sdmc:/psx3ds/psx3ds.log / debug out */
 static void tty_to_ctr_log(const char *data, u32 len, void *user) {
     (void)user;
     for (u32 i = 0u; i < len; i++) {
@@ -263,6 +263,7 @@ static const char *cfg_bios_label(const PsxConfig *cfg) {
 }
 
 static int run_autorun_mode(const CtrAutorunCfg *ar, CtrHwInfo *hw) {
+    ctr_log_set_file_enabled(true);
     plat_log("[main_3ds] autorun config detected: exe='%s' cd='%s' gpu='%s' cpu='%s' frames=%u\n",
              ar->exe, ar->cd, ar->gpu, ar->cpu, (unsigned)ar->frames);
 
@@ -640,8 +641,9 @@ int main(int argc, char **argv) {
 
     ctr_telemetry_init(&hw);
     ctr_ui_init(ui);
-    plat_log("[main_3ds] BIOS: %s (%s), %u ROM(s) found; log: sdmc:/psx3ds/psx3ds.log\n",
-             ui->bios_badge, ui->bios_path, (unsigned)ui->rom_count);
+    plat_log("[main_3ds] v%s BIOS: %s (%s), %u ROM(s) found; log_file=%d\n",
+             PSX3DS_VERSION_STR, ui->bios_badge, ui->bios_path, (unsigned)ui->rom_count,
+             (int)ctr_log_file_enabled());
     char current_game[256] = { 0 };
     u32 ui_frame_div = 0u;
     CtrFramePacer pacer;
@@ -676,6 +678,45 @@ int main(int argc, char **argv) {
             ctr_ui_set_status(ui, ui->bios_mode == CTR_BIOS_MODE_HLE
                                       ? "CD Boot mode only used with OpenBIOS/SD BIOS"
                                       : "CD Boot mode applies on next boot/reset");
+        } else if (act == CTR_UI_TOGGLE_LOG_FILE) {
+            bool next = !ctr_log_file_enabled();
+            if (!next) {
+                plat_log("[ui] SD log file disabled by user\n");
+                ctr_log_set_file_enabled(false);
+                ctr_ui_set_status(ui, "Log file saved & OFF");
+            } else {
+                ctr_log_set_file_enabled(true);
+                plat_log("[ui] psx3ds v%s SD log file enabled\n", PSX3DS_VERSION_STR);
+                ctr_ui_set_status(ui, "Log file ON -> psx3ds.log");
+            }
+            (void)ctr_telemetry_save_prefs(ctr_log_file_enabled(), ctr_telemetry_get_mode());
+        } else if (act == CTR_UI_CYCLE_TELEMETRY) {
+            pacer_reset(&pacer);
+            CtrTelemMode cur = ctr_telemetry_get_mode();
+            CtrTelemMode next;
+            if (cur == CTR_TELEM_OFF) {
+                next = CTR_TELEM_FILE;
+            } else if (cur == CTR_TELEM_FILE && ctr_telemetry_has_udp_host()) {
+                next = CTR_TELEM_UDP_FILE;
+            } else {
+                next = CTR_TELEM_OFF;
+            }
+            bool ok = ctr_telemetry_set_mode(next, ui->game_loaded ? sys : NULL, &hw,
+                                             ui->game_loaded ? current_game : NULL);
+            CtrTelemMode actual = ctr_telemetry_get_mode();
+            if (!ok) {
+                ctr_ui_set_status(ui, "Telemetry toggle failed");
+            } else if (actual == CTR_TELEM_UDP_FILE) {
+                ctr_ui_set_status(ui, "Telem ON -> UDP + telemetry.jsonl");
+            } else if (actual == CTR_TELEM_FILE) {
+                ctr_ui_set_status(ui, "Telem FILE -> telemetry.jsonl");
+            } else {
+                ctr_ui_set_status(ui, "Telemetry saved & OFF");
+            }
+            (void)ctr_telemetry_save_prefs(ctr_log_file_enabled(), actual);
+        } else if (act == CTR_UI_OPEN_BROWSER) {
+            ctr_telemetry_flush();
+            ctr_log_flush();
         } else if (act == CTR_UI_BOOT_PATH) {
             pacer_reset(&pacer);
             snprintf(current_game, sizeof(current_game), "%s", ui->pending_boot_path);
@@ -684,7 +725,7 @@ int main(int argc, char **argv) {
                 ctr_ui_set_status(ui, current_game[0] ? "Game booted" : "Booted BIOS shell");
             } else {
                 char msg[64];
-                snprintf(msg, sizeof(msg), "Boot failed rc=%d (see 4:LOG)", (int)brc);
+                snprintf(msg, sizeof(msg), "Boot failed rc=%d (see psx3ds.log)", (int)brc);
                 ctr_ui_set_status(ui, msg);
             }
         } else if (ui->game_loaded) {
@@ -741,7 +782,7 @@ int main(int argc, char **argv) {
                         ctr_ui_set_status(ui, "System reset");
                     } else {
                         char msg[64];
-                        snprintf(msg, sizeof(msg), "Reset failed rc=%d (see 4:LOG)", (int)rrc);
+                        snprintf(msg, sizeof(msg), "Reset failed rc=%d (see psx3ds.log)", (int)rrc);
                         ctr_ui_set_status(ui, msg);
                     }
                     break;
