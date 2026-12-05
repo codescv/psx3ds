@@ -1,4 +1,4 @@
-# psx3ds — A PlayStation 1 emulator for Nintendo 3DS, tuned for ARM11 (`v0.2.9`)
+# psx3ds — A PlayStation 1 emulator for Nintendo 3DS, tuned for ARM11 (`v0.2.10`)
 
 psx3ds is a PlayStation 1 (PSX) emulator for the Nintendo 3DS, written in C11 and ARMv6K
 assembly. It is designed around the 3DS ARM11 MPCore CPU (ARMv6K + VFPv2, **no NEON, no ARMv7**)
@@ -187,11 +187,11 @@ Useful `psx3ds-cli` options (run `psx3ds-cli --help` for all of them):
 
 ### Installation (CIA via FBI or 3DSX via Homebrew Launcher)
 
-Grab the latest release bundle (`psx3ds-v0.2.9-3ds.zip` or standalone `psx3ds.cia` / `psx3ds.3dsx`)
+Grab the latest release bundle (`psx3ds-v0.2.10-3ds.zip` or standalone `psx3ds.cia` / `psx3ds.3dsx`)
 from [**GitHub Releases**](https://github.com/codescv/psx3ds/releases):
 
 * **Option A — Installable `.cia` (Recommended on Luma3DS, New 3DS & Old 3DS):**
-  1. Copy `psx3ds.cia` to `sdmc:/cia/psx3ds.cia` (or extract `psx3ds-v0.2.9-3ds.zip` to the root
+  1. Copy `psx3ds.cia` to `sdmc:/cia/psx3ds.cia` (or extract `psx3ds-v0.2.10-3ds.zip` to the root
      of your SD card).
   2. Open **FBI** → `SD` → `cia` → `psx3ds.cia` → **Install and delete CIA**, then launch
      **PSX3DS** from the 3DS Home Menu.
@@ -277,6 +277,11 @@ The emulator creates the `psx3ds/` directories on first launch.
 > buffer 16 KiB aligned so it shares VIPT cache colours with the 1 MiB-aligned RX mirror, (3) pads
 > every block to a 32-byte cache line, and (4) saves `SP` in `jit_enter` (`PsxCpu.jit_saved_sp`,
 > offset `0x270`) and restores it in every `jit_exit*` path before `pop {r4-r12, pc}`.
+
+> [!NOTE]
+> **`v0.2.10` R3000A GTE IRQ fix & opt-in UDP telemetry:**
+> - **R3000A GTE-command IRQ delivery fix (`src/core/cop0.c`, `src/core/scheduler.c`):** On real PS1 hardware, external interrupts asserting while `PC` points at a COP2 GTE command (`(insn & 0xFE000000) == 0x4A000000`) still complete the GTE command while latching `EPC = PC`, so both Sony retail BIOSes and OpenBIOS advance `EPC += 4` when `ExcCode == 0` and `(*(u32 *)EPC & 0xFE000000) == 0x4A000000`. `cpu_dispatch_irq()` now steps past pending GTE command(s) (with `SR.CU2 == 1`) before latching `EPC`, eliminating the 1-frame 3D camera viewpoint flicker in *Winning Eleven 4* under `CPU: JIT` + `GTE: Inline` (verified on retail New 3DS + 4 regression tests in `test_core_bus_sched`).
+> - **UDP telemetry off by default (`src/platform/3ds/telemetry_3ds.c`):** `sdmc:/psx3ds/telemetry.cfg` now requires explicit `enabled=1` (in addition to `host=`), preventing stale config files from initializing `ac:u`/`soc:u` or allocating the `1 MiB` socket buffer during normal runs or FTP log transfers.
 
 > [!NOTE]
 > **`v0.2.9` optimizations (8 telemetry-driven rounds: locked 60 FPS, stutter-free audio, zero flicker):**
