@@ -1,6 +1,8 @@
 #include "psx3ds/cpu.h"
 #include "psx3ds/system.h"
 
+#include <string.h>
+
 void cpu_request_exit(PsxSystem *sys) {
     if (!sys) {
         return;
@@ -116,11 +118,67 @@ void cpu_raise_exception(PsxSystem *sys, u32 code, u32 pc, bool bd,
     }
 }
 
+/* Side-effect-free peek to test whether `pc` holds a COP2 GTE command (bits 31:25 == 0x25) */
+static bool cpu_pc_is_gte_cmd(const PsxSystem *sys, u32 pc) {
+    if (!sys || (pc & 3u) != 0u) {
+        return false;
+    }
+    const PsxCpu *c = &sys->cpu;
+    if (((c->cop0[COP0_SR] & PSX_SR_KUC) != 0u) && ((pc & 0x80000000u) != 0u)) {
+        return false;
+    }
+    if (!((pc < 0x20000000u) || (pc >= 0x80000000u && pc < 0xC0000000u))) {
+        return false;
+    }
+    u32 phys = pc & 0x1FFFFFFFu;
+    if (phys == 0xA0u || phys == 0xB0u || phys == 0xC0u ||
+        ((c->psexe_pending != 0u || sys->bios.psexe_pending) && phys == 0x30000u)) {
+        return false;
+    }
+    u32 ram_limit = sys->bus.strict_ram_size ? PSX_RAM_SIZE : PSX_RAM_MIRROR_END;
+    u32 insn = 0u;
+    if (phys < ram_limit) {
+        if (!sys->bus.ram) {
+            return false;
+        }
+        memcpy(&insn, sys->bus.ram + (phys & PSX_RAM_MASK), sizeof(insn));
+    } else if (phys >= PSX_BIOS_PHYS && phys < (PSX_BIOS_PHYS + PSX_BIOS_SIZE)) {
+        if (!sys->bus.bios) {
+            return false;
+        }
+        memcpy(&insn, sys->bus.bios + (phys - PSX_BIOS_PHYS), sizeof(insn));
+    } else {
+        return false;
+    }
+    return (insn & 0xFE000000u) == 0x4A000000u;
+}
+
 void cpu_dispatch_irq(PsxSystem *sys) {
     if (!sys) {
         return;
     }
     PsxCpu *c = &sys->cpu;
+    /*
+     * On real R3000A PS1 hardware, if an IRQ asserts while PC points at a GTE command
+     * ((insn & 0xFE000000) == 0x4A000000), the GTE still executes the command even
+     * though HW latches EPC at PC. Both Sony retail BIOSes and OpenBIOS inspect
+     * *(u32 *)EPC on ExcCode==0 and advance EPC += 4 whenever it is 0x4Axxxxxx to
+     * avoid re-execution. Step past pending GTE command(s) before latching EPC so the
+     * BIOS never skips an unexecuted GTE command (or skips twice).
+     */
+    for (u32 n = 0u; n < 32u && c->irq_pending != 0u &&
+                     c->in_delay_slot == 0u && !sys->quit && !sys->frame_done &&
+                     cpu_pc_is_gte_cmd(sys, c->pc);
+         ++n) {
+        c->next_pc = c->pc + 4u;
+        cpu_step_one(sys);
+        cpu_check_irq(sys);
+    }
+    if (c->irq_pending == 0u || sys->quit || sys->frame_done) {
+        c->exc_pending = 0u;
+        return;
+    }
+
     u32 epc = (c->in_delay_slot != 0u) ? (c->pc - 4u) : c->pc;
     cpu_raise_exception(sys, PSX_EXC_INT, epc, c->in_delay_slot != 0u,
                         c->branch_target, 0u, 0u);

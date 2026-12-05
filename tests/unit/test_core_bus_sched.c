@@ -300,6 +300,98 @@ int main(void) {
     CHECK(c->cop0[COP0_EPC] == 0x80010200u);
     CHECK(((c->cop0[COP0_CAUSE] >> 2) & 0x1Fu) == PSX_EXC_INT);
 
+    /*
+     * Regression tests: IRQ pending while PC points at a GTE command (0x4Axxxxxx).
+     * Hardware completes the GTE command; BIOS skips *(EPC) == 0x4Axxxxxx, so the
+     * core must step past pending GTE commands before latching EPC.
+     */
+    /* 1. Single MVMVA (0x4A486012: sf=1, mx=0(RT), vx=0(V0), cv=3(none), lm=0) */
+    psx_write32(c, 0x80010300u, 0x4A486012u);
+    psx_write32(c, 0x80010304u, 0x00000000u); /* nop */
+    c->gte_c[0] = 0x00001000u;
+    c->gte_c[1] = 0x00000000u;
+    c->gte_c[2] = 0x00001000u;
+    c->gte_c[3] = 0x00000000u;
+    c->gte_c[4] = 0x00001000u;
+    c->gte_d[0] = (0x0200u << 16) | 0x0100u;
+    c->gte_d[1] = 0x0300u;
+    c->gte_d[9] = 0xDEADu;
+    c->gte_d[10] = 0xDEADu;
+    c->gte_d[11] = 0xDEADu;
+    c->pc = 0x80010300u;
+    c->next_pc = 0x80010304u;
+    c->in_delay_slot = 0u;
+    c->cycles_left = 0;
+    c->slice_len = 0;
+    c->cycle_deficit = 0;
+    cpu_set_sr(&g_sys, PSX_SR_CU2 | PSX_SR_IEC | PSX_CAUSE_IP2);
+    CHECK(c->irq_pending == 1u);
+    psx_tick_t before_now = g_sys.sched.now;
+    sched_run(&g_sys);
+    CHECK(c->pc == PSX_EXC_VEC_RAM);
+    CHECK(c->cop0[COP0_EPC] == 0x80010304u);
+    CHECK(((c->cop0[COP0_CAUSE] >> 2) & 0x1Fu) == PSX_EXC_INT);
+    CHECK(c->gte_d[9] == 0x0100u && c->gte_d[10] == 0x0200u && c->gte_d[11] == 0x0300u);
+    CHECK(g_sys.sched.now == before_now + 1u);
+
+    /* 2. Back-to-back GTE commands: MVMVA then SQR(sf=1) (0x4A080028) */
+    psx_write32(c, 0x80010310u, 0x4A486012u);
+    psx_write32(c, 0x80010314u, 0x4A080028u);
+    psx_write32(c, 0x80010318u, 0x00000000u); /* nop */
+    c->gte_d[0] = (0x0400u << 16) | 0x0800u;
+    c->gte_d[1] = 0x0200u;
+    c->gte_d[9] = 0u;
+    c->gte_d[10] = 0u;
+    c->gte_d[11] = 0u;
+    c->pc = 0x80010310u;
+    c->next_pc = 0x80010314u;
+    c->in_delay_slot = 0u;
+    c->cycles_left = 0;
+    c->slice_len = 0;
+    c->cycle_deficit = 0;
+    cpu_set_sr(&g_sys, PSX_SR_CU2 | PSX_SR_IEC | PSX_CAUSE_IP2);
+    CHECK(c->irq_pending == 1u);
+    before_now = g_sys.sched.now;
+    sched_run(&g_sys);
+    CHECK(c->pc == PSX_EXC_VEC_RAM);
+    CHECK(c->cop0[COP0_EPC] == 0x80010318u);
+    CHECK(((c->cop0[COP0_CAUSE] >> 2) & 0x1Fu) == PSX_EXC_INT);
+    CHECK(c->gte_d[9] == 0x0400u && c->gte_d[10] == 0x0100u && c->gte_d[11] == 0x0040u);
+    CHECK(g_sys.sched.now == before_now + 2u);
+
+    /* 3. GTE command with SR.CU2 == 0 must raise CpU (CE=2) at 0x80010300, not INT */
+    c->pc = 0x80010300u;
+    c->next_pc = 0x80010304u;
+    c->in_delay_slot = 0u;
+    c->cycles_left = 0;
+    c->slice_len = 0;
+    c->cycle_deficit = 0;
+    cpu_set_sr(&g_sys, PSX_SR_IEC | PSX_CAUSE_IP2); /* SR.CU2 == 0 */
+    CHECK(c->irq_pending == 1u);
+    sched_run(&g_sys);
+    CHECK(c->pc == PSX_EXC_VEC_RAM);
+    CHECK(c->cop0[COP0_EPC] == 0x80010300u);
+    CHECK(((c->cop0[COP0_CAUSE] >> 2) & 0x1Fu) == PSX_EXC_CPU);
+    CHECK(((c->cop0[COP0_CAUSE] >> 28) & 3u) == 2u);
+    CHECK(c->exc_pending == 0u);
+
+    /* 4. Non-command COP2 insn (MFC2 $t3, d9 = 0x480B4800) must take INT directly at PC */
+    psx_write32(c, 0x80010320u, 0x480B4800u);
+    c->pc = 0x80010320u;
+    c->next_pc = 0x80010324u;
+    c->in_delay_slot = 0u;
+    c->cycles_left = 0;
+    c->slice_len = 0;
+    c->cycle_deficit = 0;
+    cpu_set_sr(&g_sys, PSX_SR_CU2 | PSX_SR_IEC | PSX_CAUSE_IP2);
+    CHECK(c->irq_pending == 1u);
+    before_now = g_sys.sched.now;
+    sched_run(&g_sys);
+    CHECK(c->pc == PSX_EXC_VEC_RAM);
+    CHECK(c->cop0[COP0_EPC] == 0x80010320u);
+    CHECK(((c->cop0[COP0_CAUSE] >> 2) & 0x1Fu) == PSX_EXC_INT);
+    CHECK(g_sys.sched.now == before_now);
+
     arena_destroy(&g_sys.arena);
     printf("test_core_bus_sched PASS\n");
     return 0;

@@ -218,6 +218,15 @@ void sched_run(PsxSystem *sys) {
     cpu_check_irq(sys);
     if (c->irq_pending != 0u) {
         cpu_dispatch_irq(sys);
+        if (c->cycles_left < 0) {
+            u32 extra = (u32)(-c->cycles_left);
+            s->now += extra;
+            s->total += (u64)extra;
+            sys->stats.cycles_total += (u64)extra;
+            c->total_cycles += (u64)extra;
+            c->cycles_left = 0;
+            c->slice_len = 0;
+        }
     }
 
     s32 next = (s->count > 0u) ? (s32)(s->q[0].when - s->now) : 0x10000;
