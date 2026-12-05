@@ -295,9 +295,8 @@ static void submit_prim(PsxSystem *sys, const GpuPrim *p) {
 /* --------------------------------------------------------------------------
  * GP0 Command Execution
  * -------------------------------------------------------------------------- */
-static void exec_gp0_polygon(PsxSystem *sys, u8 cmd) {
+static void exec_gp0_polygon_words(PsxSystem *sys, u8 cmd, const u32 *f) {
     PsxGpu *g = &sys->gpu;
-    const u32 *f = g->fifo;
 
     bool is_quad = ((cmd >> 3) & 1u) != 0u;
     bool is_tex  = ((cmd >> 2) & 1u) != 0u;
@@ -306,31 +305,35 @@ static void exec_gp0_polygon(PsxSystem *sys, u8 cmd) {
     bool is_raw  = is_tex && ((cmd & 1u) != 0u);
     u32  nverts  = is_quad ? 4u : 3u;
 
-    GpuVertex verts[4];
-    memset(verts, 0, sizeof(verts));
-
+    GpuPrim prim;
     u16 clut  = 0u;
     u16 tpage = 0u;
     u32 idx   = 0u;
 
     for (u32 i = 0u; i < nverts; i++) {
+        GpuVertex *v = &prim.v[i];
         if (i == 0u || is_gou) {
-            unpack_rgb24(f[idx++], &verts[i]);
+            unpack_rgb24(f[idx++], v);
         } else {
-            verts[i].r = verts[0].r;
-            verts[i].g = verts[0].g;
-            verts[i].b = verts[0].b;
+            v->r = prim.v[0].r;
+            v->g = prim.v[0].g;
+            v->b = prim.v[0].b;
         }
-        unpack_xy_offset(f[idx++], &g->env, &verts[i]);
+        v->_pad  = 0u;
+        v->_pad2 = 0u;
+        unpack_xy_offset(f[idx++], &g->env, v);
         if (is_tex) {
             u32 uv_word = f[idx++];
-            verts[i].u = (u8)(uv_word & 0xFFu);
-            verts[i].v = (u8)((uv_word >> 8) & 0xFFu);
+            v->u = (u8)(uv_word & 0xFFu);
+            v->v = (u8)((uv_word >> 8) & 0xFFu);
             if (i == 0u) {
                 clut = (u16)(uv_word >> 16);
             } else if (i == 1u) {
                 tpage = (u16)(uv_word >> 16);
             }
+        } else {
+            v->u = 0u;
+            v->v = 0u;
         }
     }
 
@@ -359,14 +362,14 @@ static void exec_gp0_polygon(PsxSystem *sys, u8 cmd) {
     if (is_semi)              flags |= PF_SEMI;
 
     u16 active_tp = is_tex ? tpage : (u16)(g->gpustat & 0x07FFu);
-    GpuPrim prim;
-    memset(&prim, 0, sizeof(prim));
     prim.kind      = PRIM_TRI;
     prim.flags     = flags;
     prim.abr       = (u8)((active_tp >> 5) & 3u);
     prim.tex_depth = (u8)((active_tp >> 7) & 3u);
     prim.texpage   = (u16)(active_tp & 0x09FFu);
     prim.clut      = clut;
+    prim.w         = 0u;
+    prim.h         = 0u;
 
     /*
      * PSX hardware applies the max-span cull (|dx| > 1023 || |dy| > 511) independently to each
@@ -374,26 +377,19 @@ static void exec_gp0_polygon(PsxSystem *sys, u8 cmd) {
      * PRIM_QUAD (v[0..3] in PSX Z-order) so backends do a single draw/texcache lookup; backends
      * rasterize it as (0,1,2)+(1,2,3). Otherwise submit only the surviving half as PRIM_TRI.
      */
-    bool ok0 = tri_within_max_span(&verts[0], &verts[1], &verts[2]);
-    bool ok1 = is_quad && tri_within_max_span(&verts[1], &verts[2], &verts[3]);
+    bool ok0 = tri_within_max_span(&prim.v[0], &prim.v[1], &prim.v[2]);
+    bool ok1 = is_quad && tri_within_max_span(&prim.v[1], &prim.v[2], &prim.v[3]);
     if (is_quad && ok0 && ok1) {
         prim.kind = PRIM_QUAD;
-        prim.v[0] = verts[0];
-        prim.v[1] = verts[1];
-        prim.v[2] = verts[2];
-        prim.v[3] = verts[3];
         submit_prim(sys, &prim);
     } else {
         if (ok0) {
-            prim.v[0] = verts[0];
-            prim.v[1] = verts[1];
-            prim.v[2] = verts[2];
             submit_prim(sys, &prim);
         }
         if (ok1) {
-            prim.v[0] = verts[1];
-            prim.v[1] = verts[2];
-            prim.v[2] = verts[3];
+            prim.v[0] = prim.v[1];
+            prim.v[1] = prim.v[2];
+            prim.v[2] = prim.v[3];
             submit_prim(sys, &prim);
         }
     }
@@ -507,9 +503,8 @@ static void step_gp0_polyline(PsxSystem *sys, u32 word) {
     g->fifo_n  = 0u;
 }
 
-static void exec_gp0_rect(PsxSystem *sys, u8 cmd) {
+static void exec_gp0_rect_words(PsxSystem *sys, u8 cmd, const u32 *f) {
     PsxGpu *g = &sys->gpu;
-    const u32 *f = g->fifo;
 
     u32  size_code = (cmd >> 3) & 3u;
     bool is_tex    = ((cmd >> 2) & 1u) != 0u;
@@ -519,11 +514,11 @@ static void exec_gp0_rect(PsxSystem *sys, u8 cmd) {
     bool eff_tex   = is_tex && !tex_dis;
 
     GpuPrim prim;
-    memset(&prim, 0, sizeof(prim));
     prim.kind      = PRIM_RECT;
     prim.texpage   = g->env.texpage_e1;
     prim.abr       = (u8)((g->gpustat >> 5) & 3u);
     prim.tex_depth = (u8)((g->gpustat >> 7) & 3u);
+    prim.clut      = 0u;
 
     u8 flags = 0u;
     if (eff_tex)           flags |= PF_TEXTURED;
@@ -538,12 +533,17 @@ static void exec_gp0_rect(PsxSystem *sys, u8 cmd) {
     u32 idx = 0u;
     unpack_rgb24(f[idx++], &prim.v[0]);
     unpack_xy_offset(f[idx++], &g->env, &prim.v[0]);
+    prim.v[0]._pad  = 0u;
+    prim.v[0]._pad2 = 0u;
 
     if (is_tex) {
         u32 uv_clut = f[idx++];
         prim.v[0].u = (u8)(uv_clut & 0xFFu);
         prim.v[0].v = (u8)((uv_clut >> 8) & 0xFFu);
         prim.clut   = (u16)(uv_clut >> 16);
+    } else {
+        prim.v[0].u = 0u;
+        prim.v[0].v = 0u;
     }
 
     switch (size_code) {
@@ -571,7 +571,7 @@ static void exec_gp0_packet(PsxSystem *sys) {
 
     if (cmd >= 0x20u && cmd <= 0x3Fu) {
         g->st = GP0_IDLE;
-        exec_gp0_polygon(sys, cmd);
+        exec_gp0_polygon_words(sys, cmd, f);
         return;
     }
     if (cmd >= 0x40u && cmd <= 0x5Fu) {
@@ -580,7 +580,7 @@ static void exec_gp0_packet(PsxSystem *sys) {
     }
     if (cmd >= 0x60u && cmd <= 0x7Fu) {
         g->st = GP0_IDLE;
-        exec_gp0_rect(sys, cmd);
+        exec_gp0_rect_words(sys, cmd, f);
         return;
     }
     if (cmd >= 0x80u && cmd <= 0x9Fu) {
@@ -837,6 +837,16 @@ void gpu_dma_write_words_untimed(PsxSystem *sys, const u32 *src, u32 n) {
             }
             if (i + (u32)need <= n) {
                 g->cmd = op;
+                if (op >= 0x20u && op <= 0x3Fu) {
+                    exec_gp0_polygon_words(sys, op, &src[i]);
+                    i += (u32)need;
+                    continue;
+                }
+                if (op >= 0x60u && op <= 0x7Fu) {
+                    exec_gp0_rect_words(sys, op, &src[i]);
+                    i += (u32)need;
+                    continue;
+                }
                 g->fifo_n = need;
                 g->fifo_need = need;
                 for (u32 k = 0u; k < (u32)need; k++) {

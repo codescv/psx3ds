@@ -1839,8 +1839,14 @@ static void hw_present(void *self, const GpuDisplay *d) {
                 gpu_morton_swizzle_vram_24bpp_8888((u32 *)st->disp24_tex.data,
                                                    GPU_HW_VRAM_W, GPU_HW_VRAM_H,
                                                    st->sys->gpu.vram, vx, vy, hres, vres);
+                u32 flush_h = ((u32)vres + 7u) & ~7u;
+                if (flush_h == 0u) {
+                    flush_h = 8u;
+                } else if (flush_h > GPU_HW_VRAM_H) {
+                    flush_h = GPU_HW_VRAM_H;
+                }
                 GSPGPU_FlushDataCache(st->disp24_tex.data,
-                                      GPU_HW_VRAM_W * GPU_HW_VRAM_H * sizeof(u32));
+                                      flush_h * GPU_HW_VRAM_W * sizeof(u32));
                 C3D_TexSetFilter(&st->disp24_tex, filt, filt);
                 C3D_TexBind(0, &st->disp24_tex);
                 st->cur_tex = &st->disp24_tex;

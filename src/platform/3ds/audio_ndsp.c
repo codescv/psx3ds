@@ -106,8 +106,9 @@ static void flush_dma_segment(u32 frame_off, u32 frame_cnt) {
     }
     u8 *ptr = (u8 *)g_linear_pcm + byte_start;
     u32 len = byte_end - byte_start;
-    (void)svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)ptr, len);
-    GSPGPU_FlushDataCache(ptr, len);
+    if (R_FAILED(svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)ptr, len))) {
+        (void)DSP_FlushDataCache(ptr, len);
+    }
 }
 
 static void flush_dma_range(u32 start_frame, u32 count_frames) {

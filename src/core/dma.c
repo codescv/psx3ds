@@ -306,11 +306,12 @@ static u32 dma_step_channel(PsxSystem *sys, u32 ch) {
             if (count > 0u) {
                 u32 data_off = (addr + 4u) & 0x1FFFFCu;
                 if (data_off + count * 4u <= PSX_RAM_SIZE) {
-                    memcpy(buf, ram + data_off, (size_t)count * 4u);
+                    gpu_dma_write_words_untimed(sys, (const u32 *)(const void *)(ram + data_off),
+                                                count);
                 } else {
                     bus_dma_read_words(sys, data_off, buf, count);
+                    gpu_dma_write_words_untimed(sys, buf, count);
                 }
-                gpu_dma_write_words_untimed(sys, buf, count);
                 words_sent += count;
             }
             u32 next = hdr & 0x00FFFFFFu;

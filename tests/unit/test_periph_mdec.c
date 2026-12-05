@@ -459,6 +459,84 @@ static int test_mdec_dma1_armed_before_dma0(void) {
     return 0;
 }
 
+/*
+ * Round 6 regression: streaming DMA0 chunks interleaved with DMA1 drains must
+ * produce bit-identical 24bpp output even when partial macroblocks straddle chunk
+ * boundaries and leave unparsed trailing halfwords while out_buf is being drained.
+ */
+static int test_mdec_chunked_dma0_dma1_interleaved(void) {
+    memset(&g_sys, 0, sizeof(g_sys));
+    psx_config_defaults(&g_sys.cfg, true);
+    CHECK_TRUE(arena_init(&g_sys.arena, 2u * 1024u * 1024u) == PSX_OK,
+               "arena_init chunked MDEC");
+    mdec_init(&g_sys);
+    upload_tables(&g_sys);
+
+    /* Build 4 x 24bpp macroblocks (24 blocks) with DC + AC coeffs so sizes cross 3-word chunks */
+    u16 bs_hw[256];
+    u32 n_hw = 0u;
+    for (u32 mb = 0u; mb < 4u; mb++) {
+        for (u32 b = 0u; b < 6u; b++) {
+            s32 dc = (s32)((mb * 13u + b * 7u) & 63u) - 32;
+            bs_hw[n_hw++] = pack_dc(8u, dc);
+            u32 n_ac = (mb + b) % 3u + 1u;
+            for (u32 a = 0u; a < n_ac; a++) {
+                s32 ac = ((a & 1u) ? -12 : 14) + (s32)b;
+                bs_hw[n_hw++] = pack_dc(1u, ac);
+            }
+            bs_hw[n_hw++] = 0xFE00u;
+        }
+    }
+    if ((n_hw & 1u) != 0u) {
+        bs_hw[n_hw++] = 0xFE00u;
+    }
+    u32 total_words = n_hw / 2u;
+    u32 in_words[128];
+    memcpy(in_words, bs_hw, (size_t)total_words * sizeof(u32));
+
+    /* Reference single-burst decode */
+    static u32 ref_out[4u * 192u];
+    u32 cmd1_24bpp = (1u << 29) | (2u << 27) | total_words;
+    mdec_mmio_write(&g_sys, PSX_REG_MDEC_CMD, cmd1_24bpp, 4u);
+    CHECK_TRUE(mdec_dma_in_words(&g_sys, in_words, total_words) == total_words,
+               "reference DMA0 push");
+    CHECK_TRUE(mdec_dma_out_words(&g_sys, ref_out, 4u * 192u) == 4u * 192u,
+               "reference DMA1 drain 768 words");
+
+    /* Chunked interleaved DMA0 (3 words/burst) + DMA1 drain after each burst */
+    upload_tables(&g_sys);
+    static u32 chunked_out[4u * 192u];
+    u32 out_got = 0u;
+    mdec_mmio_write(&g_sys, PSX_REG_MDEC_CMD, cmd1_24bpp, 4u);
+    for (u32 off = 0u; off < total_words; off += 3u) {
+        u32 chunk = (total_words - off < 3u) ? (total_words - off) : 3u;
+        CHECK_TRUE(mdec_dma_in_words(&g_sys, &in_words[off], chunk) == chunk,
+                   "chunked DMA0 push");
+        if (out_got < 4u * 192u) {
+            out_got += mdec_dma_out_words(&g_sys, &chunked_out[out_got], (4u * 192u) - out_got);
+        }
+    }
+    while (out_got < 4u * 192u) {
+        u32 got = mdec_dma_out_words(&g_sys, &chunked_out[out_got], (4u * 192u) - out_got);
+        if (got == 0u) {
+            break;
+        }
+        out_got += got;
+    }
+
+    CHECK_TRUE(out_got == 4u * 192u, "chunked interleaved DMA1 produced all 768 words");
+    CHECK_TRUE(memcmp(chunked_out, ref_out, sizeof(ref_out)) == 0,
+               "chunked interleaved 24bpp output bit-identical to single-burst decode");
+
+    u32 stat = mdec_mmio_read(&g_sys, PSX_REG_MDEC_STAT, 4u);
+    CHECK_TRUE((stat & (1u << 31)) != 0u, "chunked MDEC Data-Out FIFO empty after drain");
+    CHECK_TRUE((stat & (1u << 29)) == 0u, "chunked MDEC Command Busy clear after completion");
+
+    mdec_shutdown(&g_sys);
+    arena_destroy(&g_sys.arena);
+    return 0;
+}
+
 int main(void) {
     if (test_idct_exactness_and_armv6_parity() != 0) {
         return 1;
@@ -467,6 +545,9 @@ int main(void) {
         return 1;
     }
     if (test_mdec_dma1_armed_before_dma0() != 0) {
+        return 1;
+    }
+    if (test_mdec_chunked_dma0_dma1_interleaved() != 0) {
         return 1;
     }
     printf("test_periph_mdec PASS (arch_armv6k=%d)\n", PSX3DS_ARCH_ARMV6K);

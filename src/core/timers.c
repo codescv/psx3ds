@@ -565,7 +565,7 @@ static u32 timers_mmio_read(PsxSystem *sys, u32 addr, u32 width) {
                 cur_ra == sys->timers.poll_t1_ra &&
                 (u32)(now - sys->timers.poll_t1_last_cyc) <= 240u) {
                 sys->timers.poll_t1_streak++;
-                if (sys->timers.poll_t1_streak >= 8u) {
+                if (sys->timers.poll_t1_streak >= 4u) {
                     sys->timers.poll_t1_streak = 0u;
                     sys->cpu.idle_skip = 1u;
                     sys->cpu.cycles_left = 0;

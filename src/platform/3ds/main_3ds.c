@@ -656,6 +656,8 @@ int main(int argc, char **argv) {
             hidTouchRead(&touch);
         }
 
+        u8  prev_tab        = ui->active_tab;
+        u16 prev_touch_pads = ui->touch_extra_buttons;
         CtrUiAction act = ctr_ui_update(ui, ui->game_loaded ? sys : NULL, &hw,
                                         kdown, kheld, (kheld & KEY_TOUCH) ? &touch : NULL);
         if (act == CTR_UI_QUIT_APP) {
@@ -764,17 +766,22 @@ int main(int argc, char **argv) {
             ctr_audio_step_core1(sys);
             /*
              * The bottom-screen UI is software-rendered on the ARM11 (~1-2 ms per redraw on
-             * real hardware). While idle during gameplay redraw it every 15th frame (4 Hz);
-             * any new button press or touch redraws it immediately. v0.2.6: 15 is ODD so the
-             * redraw alternates the even/odd frame parity of 30 Hz VSync(2) games. Drawn
-             * before the pacer so its cost is absorbed by the frame's sleep.
+             * real hardware). Suppress redraws on PS1 gameplay button presses (`kdown`);
+             * only redraw immediately on touch/UI transitions, and refresh passive HUD stats
+             * every 31 frames (~2 Hz, odd for VSync(2) parity) or defer until 61 frames
+             * (~1 Hz) on heavy frames (`us_frame > 13500`) to protect the 60 fps budget.
              */
-            bool ui_input = (kdown != 0u) || ((kheld & KEY_TOUCH) != 0u);
-            if (++ui_frame_div >= 15u) {
-                ui_frame_div = 0u;
+            bool ui_input = ((kheld & KEY_TOUCH) != 0u) ||
+                            (ui->touch_extra_buttons != prev_touch_pads) ||
+                            (act != CTR_UI_NONE) ||
+                            (ui->active_tab != prev_tab) ||
+                            hkeys.save_state;
+            ui_frame_div++;
+            if (ui_frame_div >= 61u || (ui_frame_div >= 31u && sys->stats.us_frame <= 13500u)) {
                 ui_input = true;
             }
             if (ui_input) {
+                ui_frame_div = 0u;
                 u64 tu0 = plat_time_us();
                 ctr_ui_render(ui, sys, &hw);
                 sys->stats.us_ui += (u32)(plat_time_us() - tu0);

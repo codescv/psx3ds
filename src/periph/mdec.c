@@ -14,6 +14,7 @@ typedef struct MdecStream {
     u32        cmd_op;
     u32        param_idx;
     bool       quant_color;
+    bool       need_more_in;
     u32        in_cap_hw;
     u32        out_cap_w;
     u32        in_head;
@@ -247,31 +248,47 @@ static void mdec_emit_macroblock(PsxSystem *sys) {
 
     /* Color 16x16 macroblock (blocks: 0=Cr, 1=Cb, 2=Y1, 3=Y2, 4=Y3, 5=Y4) */
     u8 rgb_bytes[16u * 16u * 3u];
-    u32 bpos = 0u;
+    s32 bias = is_signed ? 0 : 128;
 
-    for (u32 py = 0u; py < 16u; py++) {
-        u32 cy_off = (py >> 1) * 8u;
-        u32 y_row  = (py & 7u) * 8u;
-        u32 yb_row = 2u + ((py >> 3) << 1);
+    for (u32 cy = 0u; cy < 8u; cy++) {
+        u32 c_row  = cy * 8u;
+        u32 yb_row = 2u + ((cy >> 2) << 1);
+        u32 y_row0 = (cy & 3u) << 4;
+        u32 dst_r0 = (cy * 2u) * 48u;
+        u32 dst_r1 = dst_r0 + 48u;
 
-        for (u32 px = 0u; px < 16u; px++) {
-            u32 c_idx = cy_off + (px >> 1);
+        for (u32 cx = 0u; cx < 8u; cx++) {
+            u32 c_idx = c_row + cx;
             s32 cr    = m->blocks[0][c_idx];
             s32 cb    = m->blocks[1][c_idx];
-            s32 yv    = m->blocks[yb_row + (px >> 3)][y_row + (px & 7u)];
+            s32 r_off = mdec_asr(359 * cr + 128, 8u);
+            s32 g_off = mdec_asr(-88 * cb - 183 * cr + 128, 8u);
+            s32 b_off = mdec_asr(454 * cb + 128, 8u);
 
-            s32 r = mdec_clamp_s8(yv + mdec_asr(359 * cr + 128, 8u));
-            s32 g = mdec_clamp_s8(yv + mdec_asr(-88 * cb - 183 * cr + 128, 8u));
-            s32 b = mdec_clamp_s8(yv + mdec_asr(454 * cb + 128, 8u));
+            const s16 *yblk = m->blocks[yb_row + (cx >> 2)];
+            u32 y_col0 = (cx & 3u) << 1;
+            u32 x_off  = cx * 6u;
 
-            u8 ru = is_signed ? (u8)(s8)r : (u8)(r + 128);
-            u8 gu = is_signed ? (u8)(s8)g : (u8)(g + 128);
-            u8 bu = is_signed ? (u8)(s8)b : (u8)(b + 128);
+            s32 y00 = yblk[y_row0 + y_col0];
+            s32 y01 = yblk[y_row0 + y_col0 + 1u];
+            s32 y10 = yblk[y_row0 + 8u + y_col0];
+            s32 y11 = yblk[y_row0 + 8u + y_col0 + 1u];
 
-            rgb_bytes[bpos + 0u] = ru;
-            rgb_bytes[bpos + 1u] = gu;
-            rgb_bytes[bpos + 2u] = bu;
-            bpos += 3u;
+            u8 *p0 = &rgb_bytes[dst_r0 + x_off];
+            p0[0] = (u8)(mdec_clamp_s8(y00 + r_off) + bias);
+            p0[1] = (u8)(mdec_clamp_s8(y00 + g_off) + bias);
+            p0[2] = (u8)(mdec_clamp_s8(y00 + b_off) + bias);
+            p0[3] = (u8)(mdec_clamp_s8(y01 + r_off) + bias);
+            p0[4] = (u8)(mdec_clamp_s8(y01 + g_off) + bias);
+            p0[5] = (u8)(mdec_clamp_s8(y01 + b_off) + bias);
+
+            u8 *p1 = &rgb_bytes[dst_r1 + x_off];
+            p1[0] = (u8)(mdec_clamp_s8(y10 + r_off) + bias);
+            p1[1] = (u8)(mdec_clamp_s8(y10 + g_off) + bias);
+            p1[2] = (u8)(mdec_clamp_s8(y10 + b_off) + bias);
+            p1[3] = (u8)(mdec_clamp_s8(y11 + r_off) + bias);
+            p1[4] = (u8)(mdec_clamp_s8(y11 + g_off) + bias);
+            p1[5] = (u8)(mdec_clamp_s8(y11 + b_off) + bias);
         }
     }
 
@@ -299,15 +316,17 @@ static void mdec_emit_macroblock(PsxSystem *sys) {
 }
 
 /*
- * Non-destructive RLE peek-decode of one 8x8 block from ms->in_buf[*cursor .. ms->in_head).
+ * Non-destructive RLE peek-parse of one 8x8 block from ms->in_buf[*cursor .. ms->in_head).
+ * Deferred IDCT runs in mdec_pump_decode() only after every block in the macroblock
+ * succeeds, avoiding O(N^2) wasted IDCTs on partial trailing DMA0 chunks.
  * Returns:
- *   1 = decoded complete 8x8 block (and advanced *cursor)
+ *   1 = parsed complete 8x8 block into out_blk (and advanced *cursor)
  *   0 = need more input halfwords
  *  -1 = only 0xFE00 EOB padding remained up to ms->in_head
  */
-static int mdec_try_decode_block(const MdecStream *ms, u32 *cursor,
-                                 const u8 qt[64], const s16 scale[64],
-                                 bool eof_reached, s16 out_blk[64]) {
+static int mdec_try_parse_block(const MdecStream *ms, u32 *cursor,
+                                const u8 qt[64], bool eof_reached,
+                                s16 out_blk[64]) {
     u32 p   = *cursor;
     u32 end = ms->in_head;
     u32 mask = ms->in_cap_hw - 1u;
@@ -357,7 +376,6 @@ static int mdec_try_decode_block(const MdecStream *ms, u32 *cursor,
         }
     }
 
-    mdec_idct(out_blk, scale);
     *cursor = p;
     return 1;
 }
@@ -365,7 +383,7 @@ static int mdec_try_decode_block(const MdecStream *ms, u32 *cursor,
 static void mdec_pump_decode(PsxSystem *sys) {
     PsxMdec    *m  = &sys->mdec;
     MdecStream *ms = mdec_get_stream(sys);
-    if (!ms || ms->cmd_op != 1u) {
+    if (!ms || ms->cmd_op != 1u || ms->need_more_in) {
         return;
     }
 
@@ -374,6 +392,7 @@ static void mdec_pump_decode(PsxSystem *sys) {
     u32  out_per_mb = (m->out_depth == 0u) ? 8u :
                       (m->out_depth == 1u) ? 16u :
                       (m->out_depth == 3u) ? 128u : 192u;
+    u32 emitted = 0u;
 
     while (ms->in_tail != ms->in_head) {
         if ((ms->out_head - ms->out_tail) + out_per_mb > ms->out_cap_w) {
@@ -383,13 +402,15 @@ static void mdec_pump_decode(PsxSystem *sys) {
         bool eof = (m->words_left == 0u);
         u32  cur = ms->in_tail;
         bool ok  = true;
+        bool need_idct[6] = { false, false, false, false, false, false };
 
         for (u32 b = 0u; b < n_blks; b++) {
             /* Hardware status block numbering: 4=Cr, 5=Cb, 0..3=Y1..Y4 */
             m->cur_block = mono ? 0u : ((b < 2u) ? (4u + b) : (b - 2u));
             const u8 *qt = (!mono && b < 2u) ? m->iq_uv : m->iq_y;
-            int rc = mdec_try_decode_block(ms, &cur, qt, m->idct, eof, m->blocks[b]);
+            int rc = mdec_try_parse_block(ms, &cur, qt, eof, m->blocks[b]);
             if (rc == 0) {
+                ms->need_more_in = true;
                 ok = false;
                 break;
             }
@@ -402,6 +423,8 @@ static void mdec_pump_decode(PsxSystem *sys) {
                 }
                 /* Trailing blocks padded with zeros at EOF */
                 memset(m->blocks[b], 0, 64u * sizeof(s16));
+            } else {
+                need_idct[b] = true;
             }
         }
 
@@ -409,9 +432,18 @@ static void mdec_pump_decode(PsxSystem *sys) {
             break;
         }
 
+        for (u32 b = 0u; b < n_blks; b++) {
+            if (need_idct[b]) {
+                mdec_idct(m->blocks[b], m->idct);
+            }
+        }
         ms->in_tail  = cur;
         m->cur_block = 4u;
         mdec_emit_macroblock(sys);
+        emitted++;
+    }
+
+    if (emitted > 0u) {
         sched_schedule(sys, EV_MDEC, PSX_MDEC_BLOCK_CYCLES);
     }
 
@@ -448,15 +480,16 @@ static void mdec_feed_word(PsxSystem *sys, u32 val) {
             u32 nwords  = val & 0xFFFFu;
             m->words_left = nwords;
             if (nwords > 0u) {
-                ms->cmd_op    = 1u;
-                ms->in_head   = 0u;
-                ms->in_tail   = 0u;
-                ms->out_head  = 0u;
-                ms->out_tail  = 0u;
-                m->out_r      = 0u;
-                m->out_w      = 0u;
-                m->decoding   = true;
-                m->cur_block  = 4u;
+                ms->cmd_op       = 1u;
+                ms->need_more_in = false;
+                ms->in_head      = 0u;
+                ms->in_tail      = 0u;
+                ms->out_head     = 0u;
+                ms->out_tail     = 0u;
+                m->out_r         = 0u;
+                m->out_w         = 0u;
+                m->decoding      = true;
+                m->cur_block     = 4u;
             }
         } else if (op == 2u) {
             ms->cmd_op      = 2u;
@@ -512,6 +545,7 @@ static void mdec_feed_word(PsxSystem *sys, u32 val) {
             ms->in_buf[ms->in_head++ & mask] = (u16)(val & 0xFFFFu);
             ms->in_buf[ms->in_head++ & mask] = (u16)(val >> 16);
         }
+        ms->need_more_in = false;
         m->in_fifo[(m->in_w++) & 63u] = (u16)(val & 0xFFFFu);
         m->in_fifo[(m->in_w++) & 63u] = (u16)(val >> 16);
     } else {
@@ -533,7 +567,7 @@ static u32 mdec_pop_out_word(PsxSystem *sys) {
         m->out_r++;
     }
     /* If compressed input was waiting on output space, resume decoding */
-    if (ms->cmd_op == 1u && ms->in_tail != ms->in_head) {
+    if (ms->cmd_op == 1u && !ms->need_more_in && ms->in_tail != ms->in_head) {
         mdec_pump_decode(sys);
     }
     return w;
@@ -589,12 +623,13 @@ void mdec_mmio_write(PsxSystem *sys, u32 addr, u32 val, u32 width) {
             m->out_bit15  = 0u;
             m->decoding   = false;
             if (ms) {
-                ms->cmd_op    = 0u;
-                ms->param_idx = 0u;
-                ms->in_head   = 0u;
-                ms->in_tail   = 0u;
-                ms->out_head  = 0u;
-                ms->out_tail  = 0u;
+                ms->cmd_op       = 0u;
+                ms->param_idx    = 0u;
+                ms->need_more_in = false;
+                ms->in_head      = 0u;
+                ms->in_tail      = 0u;
+                ms->out_head     = 0u;
+                ms->out_tail     = 0u;
             }
             sched_cancel(sys, EV_MDEC);
         } else {
@@ -612,7 +647,7 @@ u32 mdec_dma_in_words(PsxSystem *sys, const u32 *src, u32 n) {
     for (u32 i = 0u; i < n; i++) {
         mdec_feed_word(sys, src[i]);
         /* Batch decode periodically so input halfword buffer never saturates on huge frames */
-        if (ms && ms->cmd_op == 1u && ((i & 63u) == 63u)) {
+        if (ms && ms->cmd_op == 1u && (i + 1u < n) && ((i & 255u) == 255u)) {
             mdec_pump_decode(sys);
         }
     }
@@ -631,12 +666,42 @@ u32 mdec_dma_out_words(PsxSystem *sys, u32 *dst, u32 n) {
     if (!ms) {
         return 0u;
     }
-    if (ms->cmd_op == 1u && ms->out_tail == ms->out_head && ms->in_tail != ms->in_head) {
-        mdec_pump_decode(sys);
-    }
+    PsxMdec *m = &sys->mdec;
+    u32 mask = ms->out_cap_w - 1u;
     u32 count = 0u;
-    while (count < n && ms->out_tail != ms->out_head) {
-        dst[count++] = mdec_pop_out_word(sys);
+
+    while (count < n) {
+        u32 avail = ms->out_head - ms->out_tail;
+        if (avail == 0u) {
+            if (ms->cmd_op == 1u && !ms->need_more_in && ms->in_tail != ms->in_head) {
+                mdec_pump_decode(sys);
+                avail = ms->out_head - ms->out_tail;
+            }
+            if (avail == 0u) {
+                break;
+            }
+        }
+
+        u32 want = n - count;
+        u32 chunk = (avail < want) ? avail : want;
+        u32 pos = ms->out_tail & mask;
+        u32 first = ms->out_cap_w - pos;
+        if (first > chunk) {
+            first = chunk;
+        }
+        memcpy(&dst[count], &ms->out_buf[pos], (size_t)first * sizeof(u32));
+        if (chunk > first) {
+            memcpy(&dst[count + first], ms->out_buf, (size_t)(chunk - first) * sizeof(u32));
+        }
+
+        ms->out_tail += chunk;
+        count += chunk;
+        u32 out_adv = (m->out_w > m->out_r) ? (m->out_w - m->out_r) : 0u;
+        m->out_r += (chunk < out_adv) ? chunk : out_adv;
+    }
+
+    if (ms->cmd_op == 1u && !ms->need_more_in && ms->in_tail != ms->in_head) {
+        mdec_pump_decode(sys);
     }
     mdec_refresh_status(sys);
     return count;
@@ -645,7 +710,7 @@ u32 mdec_dma_out_words(PsxSystem *sys, u32 *dst, u32 n) {
 void mdec_event_cb(PsxSystem *sys, u32 late_cycles) {
     (void)late_cycles;
     MdecStream *ms = mdec_get_stream(sys);
-    if (ms && ms->cmd_op == 1u && ms->in_tail != ms->in_head) {
+    if (ms && ms->cmd_op == 1u && !ms->need_more_in && ms->in_tail != ms->in_head) {
         mdec_pump_decode(sys);
     }
     mdec_refresh_status(sys);
@@ -683,13 +748,14 @@ void mdec_reset(PsxSystem *sys) {
     m->status    = 0x8004FFFFu;
 
     if (ms) {
-        ms->cmd_op      = 0u;
-        ms->param_idx   = 0u;
-        ms->quant_color = false;
-        ms->in_head     = 0u;
-        ms->in_tail     = 0u;
-        ms->out_head    = 0u;
-        ms->out_tail    = 0u;
+        ms->cmd_op       = 0u;
+        ms->param_idx    = 0u;
+        ms->quant_color  = false;
+        ms->need_more_in = false;
+        ms->in_head      = 0u;
+        ms->in_tail      = 0u;
+        ms->out_head     = 0u;
+        ms->out_tail     = 0u;
     }
     sched_cancel(sys, EV_MDEC);
 }
@@ -720,10 +786,11 @@ void mdec_state(PsxSystem *sys, StateIO *st) {
         state_u32(st, &ms->param_idx);
         state_bool(st, &ms->quant_color);
         if (!st->writing) {
-            ms->in_head  = 0u;
-            ms->in_tail  = 0u;
-            ms->out_head = 0u;
-            ms->out_tail = 0u;
+            ms->need_more_in = false;
+            ms->in_head      = 0u;
+            ms->in_tail      = 0u;
+            ms->out_head     = 0u;
+            ms->out_tail     = 0u;
         }
     }
 }
