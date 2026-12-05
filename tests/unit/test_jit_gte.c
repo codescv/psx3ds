@@ -582,6 +582,35 @@ static int test_gte_inline_code_size(void) {
         }
     }
     CHECK_TRUE(worst_all * 4u + 512u < JIT_MAX_BLOCK_BYTES, "largest inline GTE kernel fits a block");
+
+    CHECK_TRUE(jit_gte_clobber_slot_mask(M_GTE(0u, 0u, 0u, 0u, 0u, 0x28u)) == 0x10u, "SQR clobber mask");
+    CHECK_TRUE(jit_gte_clobber_slot_mask(M_GTE(0u, 0u, 0u, 0u, 0u, 0x2Du)) == 0x11u, "AVSZ3 clobber mask");
+    CHECK_TRUE(jit_gte_clobber_slot_mask(M_GTE(0u, 0u, 0u, 0u, 0u, 0x2Eu)) == 0x11u, "AVSZ4 clobber mask");
+    CHECK_TRUE(jit_gte_clobber_slot_mask(M_GTE(0u, 0u, 0u, 0u, 0u, 0x06u)) == 0x13u, "NCLIP clobber mask");
+    CHECK_TRUE(jit_gte_clobber_slot_mask(M_GTE(0u, 0u, 0u, 0u, 0u, 0x3Du)) == 0x13u, "GPF clobber mask");
+    CHECK_TRUE(jit_gte_clobber_slot_mask(M_GTE(0u, 0u, 0u, 0u, 0u, 0x3Eu)) == 0x13u, "GPL clobber mask");
+    CHECK_TRUE(jit_gte_clobber_slot_mask(M_GTE(1u, 0u, 0u, 0u, 0u, 0x30u)) == 0x1Fu, "RTPT clobber mask");
+
+    CHECK_TRUE(!jit_insn_reads_gpr(M_GTE(1u, 0u, 0u, 0u, 0u, 0x30u), 16u), "GTE cmd reads no GPR");
+    CHECK_TRUE(jit_insn_reads_gpr(M_LWC2(1u, 0u, 16u), 16u) &&
+               !jit_insn_reads_gpr(M_LWC2(16u, 0u, 8u), 16u), "LWC2 reads base rs only");
+    CHECK_TRUE(jit_insn_reads_gpr(M_SWC2(1u, 0u, 16u), 16u) &&
+               !jit_insn_reads_gpr(M_SWC2(16u, 0u, 8u), 16u), "SWC2 reads base rs only");
+    CHECK_TRUE(jit_insn_reads_gpr(M_MFC2(16u, 1u), 16u), "MFC2 treated conservatively on rt");
+
+    /* Verify GTE-survivability slot assignment puts hottest GPRs in r12 (5) & lr (6) */
+    const u32 gte_block[] = {
+        M_ADDIU(16u, 16u, 1), M_ADDIU(16u, 16u, 1), M_ADDIU(16u, 16u, 1),
+        M_ADDIU(17u, 17u, 1), M_ADDIU(17u, 17u, 1),
+        M_GTE(1u, 0u, 0u, 0u, 0u, 0x30u),
+        M_BEQ(0u, 0u, -1), M_NOP
+    };
+    memcpy(g_sys[2].bus.ram + 0x10400u, gte_block, sizeof(gte_block));
+    JitScanResult sc;
+    jit_scan_block(&g_sys[2], 0x80010400u, &sc);
+    CHECK_TRUE((sc.block_flags & JB_HAS_GTE) != 0u, "JB_HAS_GTE set on GTE block");
+    CHECK_TRUE(sc.slot_to_mips[5] == 16 && sc.slot_to_mips[6] == 17,
+               "hottest GPRs on GTE block assigned to r12 (slot 5) and lr (slot 6)");
     return 0;
 }
 #endif

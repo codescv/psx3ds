@@ -153,10 +153,14 @@ static void free_slot_storage(GpuTexCache *tc, GpuTexSlot *slot) {
     }
     slot->pixels = NULL;
     slot->pixel_bytes = 0u;
+    slot->hw_phys_shr3 = 0u;
+    slot->hw_fmt = 0u;
 #else
     free(slot->pixels);
     slot->pixels = NULL;
     slot->pixel_bytes = 0u;
+    slot->hw_phys_shr3 = 0u;
+    slot->hw_fmt = 0u;
 #endif
 }
 
@@ -195,6 +199,8 @@ static bool ensure_slot_storage(GpuTexCache *tc, GpuTexSlot *slot, bool want_rgb
     C3D_TexSetFilter(tex, GPU_NEAREST, GPU_NEAREST);
 
     slot->pixels = tex->data;
+    slot->hw_phys_shr3 = osConvertVirtToPhys(tex->data) >> 3;
+    slot->hw_fmt = (u8)fmt;
 #else
     free(slot->pixels);
     tc->bytes_alloc = base;
@@ -256,6 +262,7 @@ void gpu_texcache_reset(GpuTexCache *tc) {
     tc->mru = 0u;
     tc->stalled = false;
     memset(tc->fast_idx, 0xFF, sizeof(tc->fast_idx));
+    memset(tc->slot_tiles, 0, sizeof(tc->slot_tiles));
 }
 
 void gpu_texcache_shutdown(GpuTexCache *tc) {
@@ -525,6 +532,7 @@ const GpuTexSlot *gpu_texcache_lookup(GpuTexCache *tc, const u16 *vram,
     }
 
     u64 t_tex0 = stats ? plat_time_us() : 0ULL;
+    GpuTexTileMasks *victim_tiles = &tc->slot_tiles[(u32)(victim - tc->slots)];
     GpuTexAlphaClass acls = GPU_TEX_ALPHA_ALL_OPAQUE;
     if (eff_depth == 0u) {
         bool want8 = want8_hint;
@@ -540,11 +548,11 @@ const GpuTexSlot *gpu_texcache_lookup(GpuTexCache *tc, const u16 *vram,
         if (want8) {
             acls = gpu_morton_decode_4bpp_8888((u32 *)victim->pixels, vram,
                                                tp_x, tp_y, clut_x, clut_y, &tw_norm,
-                                               &victim->tiles);
+                                               victim_tiles);
         } else {
             acls = gpu_morton_decode_4bpp_5551((u16 *)victim->pixels, vram,
                                                tp_x, tp_y, clut_x, clut_y, &tw_norm,
-                                               &victim->tiles);
+                                               victim_tiles);
             if (acls == GPU_TEX_ALPHA_MIXED) {
                 acls = GPU_TEX_ALPHA_ALL_STP;
             }
@@ -563,11 +571,11 @@ const GpuTexSlot *gpu_texcache_lookup(GpuTexCache *tc, const u16 *vram,
         if (want8) {
             acls = gpu_morton_decode_8bpp_8888((u32 *)victim->pixels, vram,
                                                tp_x, tp_y, clut_x, clut_y, &tw_norm,
-                                               &victim->tiles);
+                                               victim_tiles);
         } else {
             acls = gpu_morton_decode_8bpp_5551((u16 *)victim->pixels, vram,
                                                tp_x, tp_y, clut_x, clut_y, &tw_norm,
-                                               &victim->tiles);
+                                               victim_tiles);
             if (acls == GPU_TEX_ALPHA_MIXED) {
                 acls = GPU_TEX_ALPHA_ALL_STP;
             }
@@ -580,11 +588,11 @@ const GpuTexSlot *gpu_texcache_lookup(GpuTexCache *tc, const u16 *vram,
             return NULL;
         }
         acls = gpu_morton_decode_15bpp_5551((u16 *)victim->pixels, vram, tp_x, tp_y, &tw_norm,
-                                            &victim->tiles);
+                                            victim_tiles);
         if (acls == GPU_TEX_ALPHA_MIXED) {
             if (tc->allow_rgba8 && ensure_slot_storage(tc, victim, true)) {
                 acls = gpu_morton_decode_15bpp_8888((u32 *)victim->pixels, vram, tp_x, tp_y,
-                                                    &tw_norm, &victim->tiles);
+                                                    &tw_norm, victim_tiles);
             } else {
                 acls = GPU_TEX_ALPHA_ALL_STP;
             }

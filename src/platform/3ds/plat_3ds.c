@@ -413,7 +413,7 @@ static char      g_log_ring[CTR_LOG_LINES][CTR_LOG_COLS + 1u];
 static u32       g_log_head = 0u;  /* index of oldest line */
 static u32       g_log_count = 0u; /* valid lines */
 static FILE     *g_log_fp = NULL;
-static char      g_log_file_buf[4096];
+static char      g_log_file_buf[32768];
 static bool      g_log_fp_tried = false;
 static u32       g_log_fp_bytes = 0u;
 static char      g_tty_line[160];

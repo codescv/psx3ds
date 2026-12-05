@@ -207,6 +207,9 @@ static inline void emit_alu_imm_enc(Emitter *e, ArmCond cc, enum ArmDpOp op, u32
 static inline void emit_cmp_reg(Emitter *e, ArmCond cc, ArmReg rn, ArmReg rm) {
     emit_u32(e, ARM_DP_REG_IMM_SH(cc, ARM_OP_CMP, 1u, rn, 0u, 0u, ARM_SH_LSL, rm));
 }
+static inline void emit_cmp_reg_lsl(Emitter *e, ArmCond cc, ArmReg rn, ArmReg rm, u32 lsl) {
+    emit_u32(e, ARM_DP_REG_IMM_SH(cc, ARM_OP_CMP, 1u, rn, 0u, lsl & 31u, ARM_SH_LSL, rm));
+}
 static inline void emit_cmn_imm_enc(Emitter *e, ArmCond cc, ArmReg rn, u32 imm12_enc) {
     emit_u32(e, ARM_DP_IMM(cc, ARM_OP_CMN, 1u, rn, 0u, imm12_enc));
 }
@@ -241,6 +244,10 @@ static inline void emit_str_reg_lsl(Emitter *e, ArmCond cc, ArmReg rd, ArmReg rn
 }
 static inline void emit_ldrb_reg(Emitter *e, ArmCond cc, ArmReg rd, ArmReg rn, ArmReg rm) {
     emit_u32(e, (((u32)cc) << 28) | 0x07D00000u | (((u32)rn) << 16) | (((u32)rd) << 12) | ((u32)rm & 15u));
+}
+static inline void emit_ldrb_reg_lsr(Emitter *e, ArmCond cc, ArmReg rd, ArmReg rn, ArmReg rm, u32 lsr) {
+    emit_u32(e, (((u32)cc) << 28) | 0x07D00020u | (((u32)rn) << 16) | (((u32)rd) << 12) |
+                ((lsr & 31u) << 7) | ((u32)rm & 15u));
 }
 static inline void emit_strb_reg(Emitter *e, ArmCond cc, ArmReg rd, ArmReg rn, ArmReg rm) {
     emit_u32(e, (((u32)cc) << 28) | 0x07C00000u | (((u32)rn) << 16) | (((u32)rd) << 12) | ((u32)rm & 15u));
@@ -432,6 +439,7 @@ typedef struct JitRegAlloc {
 void jit_regalloc_reset(void);
 void jit_scan_block(const PsxSystem *sys, u32 start_pc, JitScanResult *out);
 void jit_scan_block_limit(const PsxSystem *sys, u32 start_pc, u32 max_insns, JitScanResult *out);
+bool jit_insn_reads_gpr(u32 insn, u32 reg);
 void jit_ra_init(JitRegAlloc *ra, const JitScanResult *scan);
 
 /* Read MIPS GPR into an ArmReg (returns cached slot reg, or loads into fallback_scratch) */
@@ -450,6 +458,8 @@ void   jit_ra_flush_dirty(Emitter *e, JitRegAlloc *ra);
 void   jit_ra_spill_and_invalidate_all(Emitter *e, JitRegAlloc *ra);
 /* Spill DIRTY r4-r8 slots (0..4) and mark them UNLOADED; r12 / lr slots stay live (inline GTE) */
 void   jit_ra_spill_and_invalidate_r4_r8(Emitter *e, JitRegAlloc *ra);
+/* Spill DIRTY slots in `slot_mask` and mark them UNLOADED; unmasked slots stay live */
+void   jit_ra_spill_and_invalidate_mask(Emitter *e, JitRegAlloc *ra, u8 slot_mask);
 
 /* ============================================================================
  * Inline ARM11v6K GTE Emitter & Assembly Thunks (jit_gte.c, jit_thunks.S)
@@ -458,6 +468,8 @@ void   jit_ra_spill_and_invalidate_r4_r8(Emitter *e, JitRegAlloc *ra);
 bool jit_emit_gte_inline(Emitter *e, u32 opcode);
 /* True iff jit_emit_gte_inline() would emit an inline kernel for this COP2 command */
 bool jit_can_inline_gte(u32 opcode);
+/* Exact 5-bit mask of r4-r8 cache slots clobbered by inline GTE opcode */
+u8   jit_gte_clobber_slot_mask(u32 opcode);
 /* Worst-case ARM words emitted for a COP2 command (inline kernel or C helper call) */
 u32  jit_gte_inline_words(u32 opcode);
 void jit_emit_mfc2_inline(Emitter *e, u32 gte_reg, ArmReg dst);

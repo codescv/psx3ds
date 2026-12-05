@@ -711,10 +711,39 @@ static void emit_mem_load_to_reg(Emitter *e, const PsxSystem *sys, u32 start_pc,
         return;
     }
 
-    /* Dynamic fastmem load (6 ARMv6K instructions on aligned KSEG0/KSEG1 fastpath) */
+    /* Dynamic fastmem load (6 ARMv6K instructions on aligned KSEG0/KSEG1 fastpath).
+     * When only emitting the 4-byte/2-byte alignment check (99% KSEG0 case), hoist the
+     * fastmem table fetch before `tst/bne` to hide the 2-cycle L1 load-use latency. */
     emit_calc_addr_r1(e, ra, dec, rs, simm);
-    emit_addr_guards_r1(e, sys, start_pc, stubs, n_stubs, ra, pend_reg,
-                        dec, block_cycles, width, PSX_EXC_ADEL, rs, simm);
+    bool kuc_needed = (start_pc < 0x80000000u) || sys->cfg.jit_check_kuc;
+    bool align_needed = sys->cfg.jit_check_align && (width > 1u);
+    if (align_needed) {
+        if (dec->known_rs) {
+            align_needed = ((dec->kval_rs + simm) & (width - 1u)) != 0u;
+        } else if (rs != 0u && g_proof.al_bits[rs] >= ((width == 4u) ? 2u : 1u) &&
+                   ((g_proof.al_res[rs] + simm) & (width - 1u)) == 0u) {
+            align_needed = false;
+        }
+    }
+    bool hoist_fmr = align_needed && !kuc_needed;
+    if (hoist_fmr) {
+        if (rs != 0u && !dec->known_rs) {
+            u32 wbits = (width == 4u) ? 2u : 1u;
+            if (g_proof.al_bits[rs] < wbits) {
+                g_proof.al_bits[rs] = (u8)wbits;
+                g_proof.al_res[rs] = (u8)((0u - simm) & (width - 1u));
+            }
+        }
+        u16 lbl_fault = push_exc_stub(e, stubs, n_stubs, ra, pend_reg, dec, block_cycles,
+                                      PSX_EXC_ADEL, 0u, true, 0u);
+        emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R2, ARM_R1, ARM_SH_LSR, 12u);
+        emit_ldr_reg_lsl(e, ARM_CC_AL, ARM_R2, JIT_REG_FMR, ARM_R2, 2u);
+        emit_tst_imm_enc(e, ARM_CC_AL, ARM_R1, width - 1u);
+        emit_b_label(e, ARM_CC_NE, lbl_fault);
+    } else {
+        emit_addr_guards_r1(e, sys, start_pc, stubs, n_stubs, ra, pend_reg,
+                            dec, block_cycles, width, PSX_EXC_ADEL, rs, simm);
+    }
 
     ColdStub *s = push_mem_stub(e, stubs, n_stubs, STUB_MEM_LOAD, ra, pend_reg,
                                 dec, block_cycles, width, is_signed, dst_reg);
@@ -722,8 +751,10 @@ static void emit_mem_load_to_reg(Emitter *e, const PsxSystem *sys, u32 start_pc,
         return;
     }
 
-    emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R2, ARM_R1, ARM_SH_LSR, 12u);
-    emit_ldr_reg_lsl(e, ARM_CC_AL, ARM_R2, JIT_REG_FMR, ARM_R2, 2u);
+    if (!hoist_fmr) {
+        emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R2, ARM_R1, ARM_SH_LSR, 12u);
+        emit_ldr_reg_lsl(e, ARM_CC_AL, ARM_R2, JIT_REG_FMR, ARM_R2, 2u);
+    }
     emit_cmp_imm_enc(e, ARM_CC_AL, ARM_R2, 0u);
     if (width == 4u) {
         emit_ldr_reg_lsl(e, ARM_CC_NE, dst_reg, ARM_R2, ARM_R1, 0u);
@@ -932,6 +963,60 @@ static JIT_NOINLINE bool jit_prescan_eager_targets(const PsxSystem *sys, u32 sta
     return true;
 }
 
+static inline bool can_elide_load_delay(const JitScanResult *scan, u32 idx, u32 rt) {
+    if (rt == 0u) {
+        return false;
+    }
+    if (idx + 1u < scan->n_insns) {
+        return !jit_insn_reads_gpr(scan->insns[idx + 1u].raw, rt);
+    }
+    return (scan->block_flags & JB_PEEKED_TARGET) != 0u;
+}
+
+static bool insn_cannot_trap(u32 insn) {
+    if (insn == 0u) {
+        return true;
+    }
+    u32 op = insn >> 26;
+    if (op == 0x00u) {
+        u32 fn = insn & 63u;
+        switch (fn) {
+            case 0x00u: case 0x02u: case 0x03u:
+            case 0x04u: case 0x06u: case 0x07u:
+            case 0x10u: case 0x11u: case 0x12u: case 0x13u:
+            case 0x18u: case 0x19u:
+            case 0x21u: case 0x23u: case 0x24u: case 0x25u: case 0x26u: case 0x27u:
+            case 0x2Au: case 0x2Bu:
+                return true;
+            default:
+                return false;
+        }
+    }
+    return op == 0x09u || op == 0x0Au || op == 0x0Bu ||
+           op == 0x0Cu || op == 0x0Du || op == 0x0Eu || op == 0x0Fu;
+}
+
+static bool insn_preserves_cpsr(u32 insn) {
+    if (insn == 0u) {
+        return true;
+    }
+    u32 op = insn >> 26;
+    if (op == 0x00u) {
+        u32 fn = insn & 63u;
+        switch (fn) {
+            case 0x00u: case 0x02u: case 0x03u:
+            case 0x04u: case 0x06u: case 0x07u:
+            case 0x10u: case 0x11u: case 0x12u: case 0x13u:
+            case 0x18u: case 0x19u:
+            case 0x21u: case 0x23u: case 0x24u: case 0x25u: case 0x26u: case 0x27u:
+                return true;
+            default:
+                return false;
+        }
+    }
+    return op == 0x09u || op == 0x0Cu || op == 0x0Du || op == 0x0Eu || op == 0x0Fu;
+}
+
 static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_pc,
                                                      bool is_ram, u32 max_insns) {
     JitState *j = &sys->jit;
@@ -1034,6 +1119,8 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
     u32 pend_reg = 0u;
     bool cop2_checked = false;
     bool block_always_traps = false;
+    bool br_cond_in_cpsr = false;
+    ArmCond br_cpsr_cc = ARM_CC_AL;
 
     BrTermKind br_kind = BR_NONE;
     u32 br_target_t = 0u;
@@ -1051,8 +1138,9 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
         u32 imm16 = insn & 0xFFFFu;
         u32 simm = (u32)(s32)(s16)imm16;
 
-        /* r3 = fastmem_w survives only across back-to-back SB/SH/SW */
-        if (op != 0x28u && op != 0x29u && op != 0x2Bu) {
+        /* r3 = fastmem_w survives across back-to-back SB/SH/SW (and inline SWC2) */
+        if (op != 0x28u && op != 0x29u && op != 0x2Bu &&
+            !(op == 0x3Au && sys->cfg.jit_inline_gte)) {
             g_fmw_r3_live = false;
         }
 
@@ -1069,9 +1157,10 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
                             jit_ra_commit_write(&e, &ra, rd, dst);
                         } else {
                             ArmReg r_rt = jit_ra_get_read(&e, &ra, rt, ARM_R1);
-                            emit_shift_imm(&e, ARM_CC_AL, 0u, ARM_R0, r_rt, ARM_SH_LSL, sh);
+                            ArmReg dst = jit_ra_get_write_buf(&ra, rd, ARM_R0);
+                            emit_shift_imm(&e, ARM_CC_AL, 0u, dst, r_rt, ARM_SH_LSL, sh);
                             commit_prev_load_after_alu(&e, &ra, &pend_reg, rd);
-                            jit_ra_commit_write(&e, &ra, rd, ARM_R0);
+                            jit_ra_commit_write(&e, &ra, rd, dst);
                         }
                         break;
 
@@ -1089,9 +1178,10 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
                             jit_ra_commit_write(&e, &ra, rd, dst);
                         } else {
                             ArmReg r_rt = jit_ra_get_read(&e, &ra, rt, ARM_R1);
-                            emit_shift_imm(&e, ARM_CC_AL, 0u, ARM_R0, r_rt, ash, sh);
+                            ArmReg dst = jit_ra_get_write_buf(&ra, rd, ARM_R0);
+                            emit_shift_imm(&e, ARM_CC_AL, 0u, dst, r_rt, ash, sh);
                             commit_prev_load_after_alu(&e, &ra, &pend_reg, rd);
-                            jit_ra_commit_write(&e, &ra, rd, ARM_R0);
+                            jit_ra_commit_write(&e, &ra, rd, dst);
                         }
                         break;
                     }
@@ -1117,9 +1207,10 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
                             ArmReg r_rt = jit_ra_get_read(&e, &ra, rt, ARM_R1);
                             ArmReg r_rs = jit_ra_get_read(&e, &ra, rs, ARM_R2);
                             emit_alu_imm_enc(&e, ARM_CC_AL, ARM_OP_AND, 0u, ARM_R2, r_rs, 31u);
-                            emit_shift_reg(&e, ARM_R0, r_rt, ash, ARM_R2);
+                            ArmReg dst = jit_ra_get_write_buf(&ra, rd, ARM_R0);
+                            emit_shift_reg(&e, dst, r_rt, ash, ARM_R2);
                             commit_prev_load_after_alu(&e, &ra, &pend_reg, rd);
-                            jit_ra_commit_write(&e, &ra, rd, ARM_R0);
+                            jit_ra_commit_write(&e, &ra, rd, dst);
                         }
                         break;
                     }
@@ -1248,6 +1339,7 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
                         }
                         ArmReg r_rs = jit_ra_get_read(&e, &ra, rs, ARM_R1);
                         ArmReg r_rt = jit_ra_get_read(&e, &ra, rt, ARM_R2);
+                        ArmReg dst = jit_ra_get_write_buf(&ra, rd, ARM_R0);
                         enum ArmDpOp aop = ARM_OP_ADD;
                         switch (fn) {
                             case 0x21u: aop = ARM_OP_ADD; break;
@@ -1257,13 +1349,13 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
                             default:    aop = ARM_OP_EOR; break;
                         }
                         if (fn == 0x27u) {
-                            emit_alu_reg(&e, ARM_CC_AL, ARM_OP_ORR, 0u, ARM_R0, r_rs, r_rt);
-                            emit_mvn_reg(&e, ARM_R0, ARM_R0);
+                            emit_alu_reg(&e, ARM_CC_AL, ARM_OP_ORR, 0u, dst, r_rs, r_rt);
+                            emit_mvn_reg(&e, dst, dst);
                         } else {
-                            emit_alu_reg(&e, ARM_CC_AL, aop, 0u, ARM_R0, r_rs, r_rt);
+                            emit_alu_reg(&e, ARM_CC_AL, aop, 0u, dst, r_rs, r_rt);
                         }
                         commit_prev_load_after_alu(&e, &ra, &pend_reg, rd);
-                        jit_ra_commit_write(&e, &ra, rd, ARM_R0);
+                        jit_ra_commit_write(&e, &ra, rd, dst);
                         break;
                     }
 
@@ -1275,12 +1367,13 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
                         }
                         ArmReg r_rs = jit_ra_get_read(&e, &ra, rs, ARM_R1);
                         ArmReg r_rt = jit_ra_get_read(&e, &ra, rt, ARM_R2);
-                        emit_const(&e, ARM_R0, 0u);
                         emit_cmp_reg(&e, ARM_CC_AL, r_rs, r_rt);
+                        ArmReg dst = jit_ra_get_write_buf(&ra, rd, ARM_R0);
+                        emit_const(&e, dst, 0u);
                         emit_alu_imm_enc(&e, (fn == 0x2Au) ? ARM_CC_LT : ARM_CC_LO,
-                                         ARM_OP_MOV, 0u, ARM_R0, 0u, 1u);
+                                         ARM_OP_MOV, 0u, dst, 0u, 1u);
                         commit_prev_load_after_alu(&e, &ra, &pend_reg, rd);
-                        jit_ra_commit_write(&e, &ra, rd, ARM_R0);
+                        jit_ra_commit_write(&e, &ra, rd, dst);
                         break;
                     }
 
@@ -1301,18 +1394,30 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
                 bool link_ra = (rt & 0x1Eu) == 0x10u;
                 u32 tgt_t = (dec->pc + 4u) + (simm << 2);
                 u32 tgt_f = dec->pc + 8u;
+                bool has_ds = (i + 1u < scan.n_insns);
+                u32 ds_raw = has_ds ? scan.insns[i + 1u].raw : 0u;
+                bool need_tgt_scratch = ((scan.block_flags & JB_ENDS_LOAD_DS) != 0u) ||
+                                        !has_ds || !insn_cannot_trap(ds_raw);
+                bool can_keep_cpsr = has_ds && insn_preserves_cpsr(ds_raw) &&
+                                     ((scan.block_flags & JB_ENDS_LOAD_DS) == 0u);
 
                 /* Evaluate condition on OLD rs BEFORE linking $ra (critical if rs == 31!) */
                 ArmReg r_rs = jit_ra_get_read(&e, &ra, rs, ARM_R1);
                 emit_cmp_imm_enc(&e, ARM_CC_AL, r_rs, 0u);
                 ArmCond cc = is_bgez ? ARM_CC_GE : ARM_CC_LT;
-                emit_const(&e, ARM_R0, 0u);
-                emit_alu_imm_enc(&e, cc, ARM_OP_MOV, 0u, ARM_R0, 0u, 1u);
-                emit_str_imm(&e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 4);
-
-                emit_const(&e, ARM_R2, tgt_f);
-                emit_const_cc(&e, cc, ARM_R2, tgt_t);
-                emit_str_imm(&e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 0);
+                if (can_keep_cpsr) {
+                    br_cond_in_cpsr = true;
+                    br_cpsr_cc = cc;
+                } else {
+                    emit_const(&e, ARM_R0, 0u);
+                    emit_alu_imm_enc(&e, cc, ARM_OP_MOV, 0u, ARM_R0, 0u, 1u);
+                    emit_str_imm(&e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 4);
+                    if (need_tgt_scratch) {
+                        emit_const(&e, ARM_R2, tgt_f);
+                        emit_const_cc(&e, cc, ARM_R2, tgt_t);
+                        emit_str_imm(&e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 0);
+                    }
+                }
 
                 if (link_ra) {
                     commit_prev_load_after_alu(&e, &ra, &pend_reg, 31u);
@@ -1331,8 +1436,14 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
             case 0x02u: /* J */
             case 0x03u: { /* JAL */
                 u32 tgt = ((dec->pc + 4u) & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2);
-                emit_const(&e, ARM_R0, tgt);
-                emit_str_imm(&e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 0);
+                bool has_ds = (i + 1u < scan.n_insns);
+                u32 ds_raw = has_ds ? scan.insns[i + 1u].raw : 0u;
+                bool need_tgt_scratch = ((scan.block_flags & JB_ENDS_LOAD_DS) != 0u) ||
+                                        !has_ds || !insn_cannot_trap(ds_raw);
+                if (need_tgt_scratch) {
+                    emit_const(&e, ARM_R0, tgt);
+                    emit_str_imm(&e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 0);
+                }
                 if (op == 0x03u) {
                     commit_prev_load_after_alu(&e, &ra, &pend_reg, 31u);
                     ArmReg dst = jit_ra_get_write_buf(&ra, 31u, ARM_R0);
@@ -1352,11 +1463,19 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
             case 0x07u: { /* BGTZ */
                 u32 tgt_t = (dec->pc + 4u) + (simm << 2);
                 u32 tgt_f = dec->pc + 8u;
+                bool has_ds = (i + 1u < scan.n_insns);
+                u32 ds_raw = has_ds ? scan.insns[i + 1u].raw : 0u;
+                bool need_tgt_scratch = ((scan.block_flags & JB_ENDS_LOAD_DS) != 0u) ||
+                                        !has_ds || !insn_cannot_trap(ds_raw);
+                bool can_keep_cpsr = has_ds && insn_preserves_cpsr(ds_raw) &&
+                                     ((scan.block_flags & JB_ENDS_LOAD_DS) == 0u);
 
                 if (op == 0x04u && rs == rt) {
                     /* Unconditional branch idiom `beq $r, $r, target` */
-                    emit_const(&e, ARM_R0, tgt_t);
-                    emit_str_imm(&e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 0);
+                    if (need_tgt_scratch) {
+                        emit_const(&e, ARM_R0, tgt_t);
+                        emit_str_imm(&e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 0);
+                    }
                     commit_prev_load_after_alu(&e, &ra, &pend_reg, 0u);
                     br_kind = BR_STATIC_UNCOND;
                     br_target_t = tgt_t;
@@ -1379,13 +1498,19 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
                     cc = (op == 0x06u) ? ARM_CC_LE : ARM_CC_GT;
                 }
 
-                emit_const(&e, ARM_R0, 0u);
-                emit_alu_imm_enc(&e, cc, ARM_OP_MOV, 0u, ARM_R0, 0u, 1u);
-                emit_str_imm(&e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 4);
-
-                emit_const(&e, ARM_R2, tgt_f);
-                emit_const_cc(&e, cc, ARM_R2, tgt_t);
-                emit_str_imm(&e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 0);
+                if (can_keep_cpsr) {
+                    br_cond_in_cpsr = true;
+                    br_cpsr_cc = cc;
+                } else {
+                    emit_const(&e, ARM_R0, 0u);
+                    emit_alu_imm_enc(&e, cc, ARM_OP_MOV, 0u, ARM_R0, 0u, 1u);
+                    emit_str_imm(&e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 4);
+                    if (need_tgt_scratch) {
+                        emit_const(&e, ARM_R2, tgt_f);
+                        emit_const_cc(&e, cc, ARM_R2, tgt_t);
+                        emit_str_imm(&e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 0);
+                    }
+                }
 
                 commit_prev_load_after_alu(&e, &ra, &pend_reg, 0u);
                 br_kind = BR_STATIC_COND;
@@ -1425,13 +1550,14 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
                     jit_ra_commit_write(&e, &ra, rt, dst);
                 } else {
                     ArmReg r_rs = jit_ra_get_read(&e, &ra, rs, ARM_R1);
+                    ArmReg dst = jit_ra_get_write_buf(&ra, rt, ARM_R0);
                     if ((s32)simm >= 0) {
-                        emit_add_u32(&e, ARM_R0, r_rs, simm, ARM_R2);
+                        emit_add_u32(&e, dst, r_rs, simm, ARM_R2);
                     } else {
-                        emit_sub_u32(&e, ARM_R0, r_rs, (u32)(0u - simm), ARM_R2);
+                        emit_sub_u32(&e, dst, r_rs, (u32)(0u - simm), ARM_R2);
                     }
                     commit_prev_load_after_alu(&e, &ra, &pend_reg, rt);
-                    jit_ra_commit_write(&e, &ra, rt, ARM_R0);
+                    jit_ra_commit_write(&e, &ra, rt, dst);
                 }
                 break;
             }
@@ -1443,22 +1569,19 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
                     break;
                 }
                 ArmReg r_rs = jit_ra_get_read(&e, &ra, rs, ARM_R1);
-                emit_const(&e, ARM_R0, 0u);
                 u32 enc_imm = 0u;
                 if (arm_encode_imm(simm, &enc_imm)) {
                     emit_cmp_imm_enc(&e, ARM_CC_AL, r_rs, enc_imm);
-                } else if (op == 0x0Bu && arm_encode_imm(0u - simm, &enc_imm)) {
-                    /* Note: CMN sets C=1 iff rn + imm >= 2^32, NOT safe for signed LT if V flips */
-                    emit_const(&e, ARM_R2, simm);
-                    emit_cmp_reg(&e, ARM_CC_AL, r_rs, ARM_R2);
                 } else {
                     emit_const(&e, ARM_R2, simm);
                     emit_cmp_reg(&e, ARM_CC_AL, r_rs, ARM_R2);
                 }
+                ArmReg dst = jit_ra_get_write_buf(&ra, rt, ARM_R0);
+                emit_const(&e, dst, 0u);
                 emit_alu_imm_enc(&e, (op == 0x0Au) ? ARM_CC_LT : ARM_CC_LO,
-                                 ARM_OP_MOV, 0u, ARM_R0, 0u, 1u);
+                                 ARM_OP_MOV, 0u, dst, 0u, 1u);
                 commit_prev_load_after_alu(&e, &ra, &pend_reg, rt);
-                jit_ra_commit_write(&e, &ra, rt, ARM_R0);
+                jit_ra_commit_write(&e, &ra, rt, dst);
                 break;
             }
 
@@ -1480,17 +1603,18 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
                     break;
                 }
                 ArmReg r_rs = jit_ra_get_read(&e, &ra, rs, ARM_R1);
+                ArmReg dst = jit_ra_get_write_buf(&ra, rt, ARM_R0);
                 enum ArmDpOp aop = (op == 0x0Cu) ? ARM_OP_AND
                                                  : ((op == 0x0Du) ? ARM_OP_ORR : ARM_OP_EOR);
                 u32 enc_imm = 0u;
                 if (arm_encode_imm(imm16, &enc_imm)) {
-                    emit_alu_imm_enc(&e, ARM_CC_AL, aop, 0u, ARM_R0, r_rs, enc_imm);
+                    emit_alu_imm_enc(&e, ARM_CC_AL, aop, 0u, dst, r_rs, enc_imm);
                 } else {
                     emit_const(&e, ARM_R2, imm16);
-                    emit_alu_reg(&e, ARM_CC_AL, aop, 0u, ARM_R0, r_rs, ARM_R2);
+                    emit_alu_reg(&e, ARM_CC_AL, aop, 0u, dst, r_rs, ARM_R2);
                 }
                 commit_prev_load_after_alu(&e, &ra, &pend_reg, rt);
-                jit_ra_commit_write(&e, &ra, rt, ARM_R0);
+                jit_ra_commit_write(&e, &ra, rt, dst);
                 break;
             }
 
@@ -1531,15 +1655,23 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
                         commit_prev_load_after_alu(&e, &ra, &pend_reg, 0u);
                     }
                 } else if (rs == 0x00u) { /* MFC0 (load-delayed!) */
+                    bool elide = can_elide_load_delay(&scan, i, rt);
+                    s8 dst_slot = elide ? ra.mips_to_slot[rt] : -1;
+                    ArmReg load_dst = (dst_slot >= 0) ? k_jit_slot_regs[(u32)dst_slot] : ARM_R0;
                     if (rd == COP0_PRID) {
-                        emit_const(&e, ARM_R0, PSX_COP0_PRID_VALUE);
+                        emit_const(&e, load_dst, PSX_COP0_PRID_VALUE);
                     } else if (rd < 16u) {
-                        emit_ldr_imm(&e, ARM_CC_AL, ARM_R0, JIT_REG_CPU,
+                        emit_ldr_imm(&e, ARM_CC_AL, load_dst, JIT_REG_CPU,
                                      (s32)(PSX_OFF_COP0 + rd * 4u));
                     } else {
-                        emit_const(&e, ARM_R0, 0u);
+                        emit_const(&e, load_dst, 0u);
                     }
-                    stage_new_delayed_load(&e, &ra, &pend_reg, rt, ARM_R0);
+                    if (elide) {
+                        commit_prev_load_after_alu(&e, &ra, &pend_reg, rt);
+                        jit_ra_commit_write(&e, &ra, rt, load_dst);
+                    } else {
+                        stage_new_delayed_load(&e, &ra, &pend_reg, rt, ARM_R0);
+                    }
                 } else if (rs == 0x04u) { /* MTC0 */
                     ArmReg r_rt = jit_ra_get_read(&e, &ra, rt, ARM_R1);
                     if (rd == COP0_SR) {
@@ -1600,9 +1732,9 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
                 if ((rs & 0x10u) != 0u) {
                     bool emitted_inline = false;
                     if (sys->cfg.jit_inline_gte && jit_can_inline_gte(insn)) {
-                        /* Inline kernels clobber r0-r8 only: spill + unload r4-r8 slots,
-                         * keep r12 / lr slots live. C fallback (emit_call) preserves all 7. */
-                        jit_ra_spill_and_invalidate_r4_r8(&e, &ra);
+                        /* Spill & unload ONLY the r4-r8 slots touched by this GTE opcode;
+                         * un-clobbered slots + r12 / lr stay live across the kernel! */
+                        jit_ra_spill_and_invalidate_mask(&e, &ra, jit_gte_clobber_slot_mask(insn));
                         emitted_inline = jit_emit_gte_inline(&e, insn);
                     }
                     if (!emitted_inline) {
@@ -1612,23 +1744,45 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
                     }
                     commit_prev_load_after_alu(&e, &ra, &pend_reg, 0u);
                 } else if (rs == 0x00u) { /* MFC2 (load-delayed!) */
+                    bool elide = can_elide_load_delay(&scan, i, rt);
+                    ArmReg load_dst = ARM_R0;
                     if (sys->cfg.jit_inline_gte) {
-                        jit_emit_mfc2_inline(&e, rd, ARM_R0);
+                        s8 dst_slot = elide ? ra.mips_to_slot[rt] : -1;
+                        if (dst_slot >= 0) {
+                            load_dst = k_jit_slot_regs[(u32)dst_slot];
+                        }
+                        jit_emit_mfc2_inline(&e, rd, load_dst);
                     } else {
                         emit_mov_reg(&e, ARM_R0, JIT_REG_CPU);
                         emit_const(&e, ARM_R1, rd);
                         emit_call(&e, (const void *)(uintptr_t)jit_gte_read_data_wrap, false);
                     }
-                    stage_new_delayed_load(&e, &ra, &pend_reg, rt, ARM_R0);
+                    if (elide) {
+                        commit_prev_load_after_alu(&e, &ra, &pend_reg, rt);
+                        jit_ra_commit_write(&e, &ra, rt, load_dst);
+                    } else {
+                        stage_new_delayed_load(&e, &ra, &pend_reg, rt, ARM_R0);
+                    }
                 } else if (rs == 0x02u) { /* CFC2 (load-delayed!) */
+                    bool elide = can_elide_load_delay(&scan, i, rt);
+                    ArmReg load_dst = ARM_R0;
                     if (sys->cfg.jit_inline_gte) {
-                        jit_emit_cfc2_inline(&e, rd, ARM_R0);
+                        s8 dst_slot = elide ? ra.mips_to_slot[rt] : -1;
+                        if (dst_slot >= 0) {
+                            load_dst = k_jit_slot_regs[(u32)dst_slot];
+                        }
+                        jit_emit_cfc2_inline(&e, rd, load_dst);
                     } else {
                         emit_mov_reg(&e, ARM_R0, JIT_REG_CPU);
                         emit_const(&e, ARM_R1, rd);
                         emit_call(&e, (const void *)(uintptr_t)jit_gte_read_ctrl_wrap, false);
                     }
-                    stage_new_delayed_load(&e, &ra, &pend_reg, rt, ARM_R0);
+                    if (elide) {
+                        commit_prev_load_after_alu(&e, &ra, &pend_reg, rt);
+                        jit_ra_commit_write(&e, &ra, rt, load_dst);
+                    } else {
+                        stage_new_delayed_load(&e, &ra, &pend_reg, rt, ARM_R0);
+                    }
                 } else if (rs == 0x04u) { /* MTC2 */
                     ArmReg r_rt = jit_ra_get_read(&e, &ra, rt, ARM_R1);
                     if (sys->cfg.jit_inline_gte) {
@@ -1668,10 +1822,20 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
             case 0x25u: { /* LHU */
                 u8 width = (op == 0x23u) ? 4u : ((op == 0x21u || op == 0x25u) ? 2u : 1u);
                 bool is_signed = (op == 0x20u || op == 0x21u);
-                emit_mem_load_to_reg(&e, sys, start_pc, stubs, &n_stubs,
-                                     &ra, pend_reg, dec, scan.total_cycles,
-                                     rs, simm, width, is_signed, ARM_R0);
-                stage_new_delayed_load(&e, &ra, &pend_reg, rt, ARM_R0);
+                if (can_elide_load_delay(&scan, i, rt)) {
+                    s8 dst_slot = ra.mips_to_slot[rt];
+                    ArmReg load_dst = (dst_slot >= 0) ? k_jit_slot_regs[(u32)dst_slot] : ARM_R0;
+                    emit_mem_load_to_reg(&e, sys, start_pc, stubs, &n_stubs,
+                                         &ra, pend_reg, dec, scan.total_cycles,
+                                         rs, simm, width, is_signed, load_dst);
+                    commit_prev_load_after_alu(&e, &ra, &pend_reg, rt);
+                    jit_ra_commit_write(&e, &ra, rt, load_dst);
+                } else {
+                    emit_mem_load_to_reg(&e, sys, start_pc, stubs, &n_stubs,
+                                         &ra, pend_reg, dec, scan.total_cycles,
+                                         rs, simm, width, is_signed, ARM_R0);
+                    stage_new_delayed_load(&e, &ra, &pend_reg, rt, ARM_R0);
+                }
                 break;
             }
 
@@ -1903,9 +2067,13 @@ static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_p
                              scan.idle_loop_cycles, br_target_t);
         } else if (br_kind == BR_STATIC_COND) {
             u16 lbl_taken = arm_label_create(&e);
-            emit_ldr_imm(&e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 4);
-            emit_cmp_imm_enc(&e, ARM_CC_AL, ARM_R0, 0u);
-            emit_b_label(&e, ARM_CC_NE, lbl_taken);
+            if (br_cond_in_cpsr) {
+                emit_b_label(&e, br_cpsr_cc, lbl_taken);
+            } else {
+                emit_ldr_imm(&e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, PSX_OFF_GTE_SCRATCH + 4);
+                emit_cmp_imm_enc(&e, ARM_CC_AL, ARM_R0, 0u);
+                emit_b_label(&e, ARM_CC_NE, lbl_taken);
+            }
 
             emit_static_link(&e, sys, start_pc, scan.ram_pages, scan.ends_unlinked,
                              lbl_entry_fast, lbl_exit_stub, false, 0u, br_target_f);

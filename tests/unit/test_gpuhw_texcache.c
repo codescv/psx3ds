@@ -684,6 +684,69 @@ static int test_morton_24bpp_tile_fastpath(u16 *vram) {
     return 0;
 }
 
+static int test_round8_layout_and_tri_uv_fastpath(u16 *vram) {
+    CHECK(sizeof(GpuTexSlot) <= 96u, "GpuTexSlot stays compact without embedded GpuTexTileMasks");
+
+    GpuTexCache tc;
+    CHECK(gpu_texcache_init(&tc, true, GPU_HW_TEXCACHE_SLOTS), "gpu_texcache_init");
+    memset(vram, 0, GPU_HW_VRAM_W * GPU_HW_VRAM_H * sizeof(u16));
+    /* Mixed texels (STP=0 and STP=1) in top-left 8x8 tile of page (0,0) */
+    vram[0] = 0x001Fu;
+    vram[1] = 0x801Fu;
+    bool hit = true;
+    const GpuTexSlot *s = gpu_texcache_lookup(&tc, vram, 0x0080u, 2u, 0u, NULL, NULL, &hit);
+    CHECK(s != NULL && !hit, "15bpp lookup allocates slot");
+    u32 idx = (u32)(s - tc.slots);
+    GpuTexAlphaClass cls = gpu_tex_tiles_classify(&tc.slot_tiles[idx], 0, 0, 7, 7);
+    CHECK(cls == GPU_TEX_ALPHA_MIXED, "out-of-line slot_tiles classifies mixed tile");
+    gpu_texcache_reset(&tc);
+    CHECK(tc.slot_tiles[idx].stp0[0] == 0u && tc.slot_tiles[idx].stp1[0] == 0u,
+          "reset zeroes out-of-line slot_tiles");
+    gpu_texcache_shutdown(&tc);
+
+    /* Integer fastpath (< 2.5x minification) vs float reciprocal equivalence */
+    u32 rng = 0x13572468u;
+    for (u32 iter = 0u; iter < 5000u; ++iter) {
+        s32 det, nu;
+        if (iter < 12u) {
+            static const s32 k_edges[12][2] = {
+                { 1, 2 }, { -1, 2 }, { 3, 2 }, { -3, 2 },
+                { 5, 2 }, { -5, 2 }, { 0, 7 }, { 4, 3 },
+                { -4, 3 }, { 7, -3 }, { 2, -2 }, { -2, -2 }
+            };
+            nu  = k_edges[iter][0];
+            det = k_edges[iter][1];
+        } else {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            det = (s32)(rng & 0x7FFu) - 1024;
+            if (det == 0) det = 1;
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            nu = ((s32)(rng & 0xFFFu) - 2048);
+        }
+        s32 cu_flt = 8;
+        if (nu != 0) {
+            float q = (float)nu * (1.0f / (float)det);
+            cu_flt -= (s32)(q >= 0.0f ? (q + 0.5f) : (q - 0.5f));
+        }
+        s32 cu_int = 8;
+        if (nu != 0) {
+            u32 d  = (u32)(det < 0 ? -det : det);
+            u32 u2 = (u32)(nu < 0 ? -nu : nu) << 1;
+            if (u2 < d * 5u) {
+                if (u2 >= d) {
+                    s32 mag = (u2 < d * 3u) ? 1 : 2;
+                    cu_int -= ((nu ^ det) < 0) ? -mag : mag;
+                }
+            } else {
+                float q = (float)nu * (1.0f / (float)det);
+                cu_int -= (s32)(q >= 0.0f ? (q + 0.5f) : (q - 0.5f));
+            }
+        }
+        CHECK(cu_int == cu_flt, "integer tri_uv_to_hw fastpath matches float formula");
+    }
+    return 0;
+}
+
 int main(void) {
     u16 *vram = (u16 *)calloc(GPU_HW_VRAM_W * GPU_HW_VRAM_H, sizeof(u16));
     CHECK(vram != NULL, "calloc 1 MiB shadow VRAM");
@@ -697,7 +760,8 @@ int main(void) {
         test_texpage_wrap_and_cell_coherence(vram) != 0 ||
         test_texcache_clut_dirty_victim_priority(vram) != 0 ||
         test_texcache_hint_table(vram) != 0 ||
-        test_morton_24bpp_tile_fastpath(vram) != 0) {
+        test_morton_24bpp_tile_fastpath(vram) != 0 ||
+        test_round8_layout_and_tri_uv_fastpath(vram) != 0) {
         free(vram);
         return 1;
     }

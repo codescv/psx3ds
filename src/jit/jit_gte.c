@@ -335,8 +335,72 @@ static void gte_emit_guard_2p30(Emitter *e, ArmReg val_reg, ArmReg scratch, u16 
     emit_b_label(e, ARM_CC_MI, lbl_bounce);
 }
 
+/*
+ * Inline ARM11v6K UNR reciprocal division: r7 = SZ3 (0..0xFFFF), r8 = GTE_REG_FLAG.
+ * Returns r7 = q (0..0x1FFFF) and ORs bit 17 of r8 on overflow.
+ * Clobbers r0-r4 and r7 ONLY (preserves r5 = IR1, r6 = IR2, r12, lr).
+ */
+static void gte_emit_unr_inline(Emitter *e) {
+    u16 lbl_ovf  = arm_label_create(e);
+    u16 lbl_done = arm_label_create(e);
+    u32 enc8000 = 0u, enc100 = 0u, enc2m = 0u, enc20000 = 0u;
+    (void)arm_encode_imm(0x8000u, &enc8000);
+    (void)arm_encode_imm(0x100u, &enc100);
+    (void)arm_encode_imm(0x02000000u, &enc2m);
+    (void)arm_encode_imm(0x20000u, &enc20000);
+
+    emit_ldr_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_C(26u)); /* H */
+    emit_uxth(e, ARM_CC_AL, ARM_R0, ARM_R0, 0u);
+    emit_cmp_reg_lsl(e, ARM_CC_AL, ARM_R0, ARM_R7, 1u);
+    emit_b_label(e, ARM_CC_CS, lbl_ovf);
+
+    emit_clz(e, ARM_CC_AL, ARM_R3, ARM_R7);
+    emit_alu_imm_enc(e, ARM_CC_AL, ARM_OP_SUB, 0u, ARM_R3, ARM_R3, 16u);
+    emit_shift_reg(e, ARM_R0, ARM_R0, ARM_SH_LSL, ARM_R3);
+    emit_shift_reg(e, ARM_R1, ARM_R7, ARM_SH_LSL, ARM_R3);
+
+    emit_alu_imm_enc(e, ARM_CC_AL, ARM_OP_BIC, 0u, ARM_R3, ARM_R1, enc8000);
+    emit_alu_imm_enc(e, ARM_CC_AL, ARM_OP_ADD, 0u, ARM_R3, ARM_R3, 0x40u);
+    emit_const(e, ARM_R2, (u32)(uintptr_t)jit_gte_unr_table_ptr());
+    emit_ldrb_reg_lsr(e, ARM_CC_AL, ARM_R2, ARM_R2, ARM_R3, 7u);
+    emit_alu_imm_enc(e, ARM_CC_AL, ARM_OP_ADD, 0u, ARM_R2, ARM_R2, enc100);
+    emit_alu_imm_enc(e, ARM_CC_AL, ARM_OP_ADD, 0u, ARM_R2, ARM_R2, 1u);
+
+    emit_mul(e, ARM_CC_AL, ARM_R3, ARM_R1, ARM_R2);
+    emit_alu_imm_enc(e, ARM_CC_AL, ARM_OP_MOV, 0u, ARM_R4, 0u, enc2m);
+    emit_alu_imm_enc(e, ARM_CC_AL, ARM_OP_ADD, 0u, ARM_R4, ARM_R4, 0x80u);
+    emit_alu_reg(e, ARM_CC_AL, ARM_OP_SUB, 0u, ARM_R3, ARM_R4, ARM_R3);
+    emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R3, ARM_R3, ARM_SH_ASR, 8u);
+
+    emit_mul(e, ARM_CC_AL, ARM_R1, ARM_R3, ARM_R2);
+    emit_alu_imm_enc(e, ARM_CC_AL, ARM_OP_ADD, 0u, ARM_R1, ARM_R1, 0x80u);
+    emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R1, ARM_R1, ARM_SH_ASR, 8u);
+
+    emit_umull(e, ARM_CC_AL, ARM_R2, ARM_R3, ARM_R0, ARM_R1);
+    emit_alu_imm_enc(e, ARM_CC_AL, ARM_OP_ADD, 1u /*S*/, ARM_R2, ARM_R2, enc8000);
+    emit_alu_imm_enc(e, ARM_CC_AL, ARM_OP_ADC, 0u, ARM_R3, ARM_R3, 0u);
+    emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R7, ARM_R2, ARM_SH_LSR, 16u);
+    emit_alu_reg_sh(e, ARM_CC_AL, ARM_OP_ORR, 0u, ARM_R7, ARM_R7, ARM_R3, ARM_SH_LSL, 16u);
+
+    emit_alu_imm_enc(e, ARM_CC_AL, ARM_OP_MOV, 0u, ARM_R2, 0u, enc20000);
+    emit_alu_imm_enc(e, ARM_CC_AL, ARM_OP_SUB, 0u, ARM_R2, ARM_R2, 1u);
+    emit_cmp_reg(e, ARM_CC_AL, ARM_R7, ARM_R2);
+    emit_mov_reg_cc(e, ARM_CC_HI, ARM_R7, ARM_R2);
+    emit_b_label(e, ARM_CC_AL, lbl_done);
+
+    arm_label_bind(e, lbl_ovf);
+    emit_alu_imm_enc(e, ARM_CC_AL, ARM_OP_MOV, 0u, ARM_R7, 0u, enc20000);
+    emit_alu_imm_enc(e, ARM_CC_AL, ARM_OP_SUB, 0u, ARM_R7, ARM_R7, 1u);
+    gte_emit_flag_bit_cc(e, ARM_CC_AL, 17u);
+
+    arm_label_bind(e, lbl_done);
+}
+
 /* Emit one vertex of RTPS / RTPT (with matrix already verified |TR| < 2^30) */
-static void gte_emit_rtp_vertex(Emitter *e, u32 v_idx, bool sf12, bool lm, bool do_dq) {
+static void gte_emit_rtp_vertex(Emitter *e, u32 v_idx, bool sf12, bool lm,
+                                bool do_dq, bool is_rtpt) {
+    bool write_final = !is_rtpt || (v_idx == 2u);
+
     /* Load vertex VXY -> r0, VZ -> r1; matrix words loaded as needed */
     emit_ldr_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(v_idx * 2u));
     emit_ldr_imm(e, ARM_CC_AL, ARM_R1, JIT_REG_CPU, OFF_D(v_idx * 2u + 1u));
@@ -350,9 +414,13 @@ static void gte_emit_rtp_vertex(Emitter *e, u32 v_idx, bool sf12, bool lm, bool 
     emit_smlald(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R0, ARM_R5);
     emit_smlalxy(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R1, ARM_R6, false, false);
     gte_emit_shift_sf64(e, ARM_R2, ARM_R3, ARM_R4, sf12);
-    emit_str_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_D(25u));
-    gte_emit_sat_ir(e, ARM_R5, ARM_R2, 1u, lm);
-    emit_str_imm(e, ARM_CC_AL, ARM_R5, JIT_REG_CPU, OFF_D(9u));
+    if (write_final) {
+        emit_str_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_D(25u));
+    }
+    gte_emit_sat_ir(e, ARM_R5, ARM_R2, 1u, lm); /* r5 = (s16)IR1 kept live */
+    if (write_final) {
+        emit_str_imm(e, ARM_CC_AL, ARM_R5, JIT_REG_CPU, OFF_D(9u));
+    }
 
     /* --- Row 1: MAC2 = (TRY << 12) + R21*VX + R22*VY + R23*VZ --- */
     emit_ldr_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_C(6u)); /* TRY */
@@ -363,69 +431,72 @@ static void gte_emit_rtp_vertex(Emitter *e, u32 v_idx, bool sf12, bool lm, bool 
     emit_smlalxy(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R0, ARM_R7, true, false);  /* VY * R22 */
     emit_smlalxy(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R1, ARM_R7, false, true);  /* VZ * R23 */
     gte_emit_shift_sf64(e, ARM_R2, ARM_R3, ARM_R4, sf12);
-    emit_str_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_D(26u));
-    gte_emit_sat_ir(e, ARM_R6, ARM_R2, 2u, lm);
-    emit_str_imm(e, ARM_CC_AL, ARM_R6, JIT_REG_CPU, OFF_D(10u));
+    if (write_final) {
+        emit_str_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_D(26u));
+    }
+    gte_emit_sat_ir(e, ARM_R6, ARM_R2, 2u, lm); /* r6 = (s16)IR2 kept live */
+    if (write_final) {
+        emit_str_imm(e, ARM_CC_AL, ARM_R6, JIT_REG_CPU, OFF_D(10u));
+    }
 
-    /* --- Row 2: MAC3 = (TRZ << 12) + R31*VX + R32*VY + R33*VZ --- */
+    /* --- Row 2: MAC3 = (TRZ << 12) + R31*VX + R32*VY + R33*VZ (preserves r5, r6) --- */
     emit_ldr_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_C(7u)); /* TRZ */
-    emit_ldr_imm(e, ARM_CC_AL, ARM_R5, JIT_REG_CPU, OFF_C(3u)); /* R32:R31 */
-    emit_ldr_imm(e, ARM_CC_AL, ARM_R6, JIT_REG_CPU, OFF_C(4u)); /* ---:R33 */
     emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R3, ARM_R2, ARM_SH_LSL, 12u);
     emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R4, ARM_R2, ARM_SH_ASR, 20u);
-    emit_smlald(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R0, ARM_R5);
-    emit_smlalxy(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R1, ARM_R6, false, false);
+    emit_ldr_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_C(3u)); /* R32:R31 */
+    emit_smlald(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R0, ARM_R2);
+    emit_ldr_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_C(4u)); /* ---:R33 */
+    emit_smlalxy(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R1, ARM_R2, false, false);
 
-    /* Store MAC3 = (raw2 >> sf) */
+    /* Store MAC3 = (raw2 >> sf) only when final vertex */
     gte_emit_shift_sf64(e, ARM_R2, ARM_R3, ARM_R4, sf12);
-    emit_str_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_D(27u));
+    if (write_final) {
+        emit_str_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_D(27u));
+    }
 
-    /* r5 = raw2 >> 12 (from 44-bit sum, safe in s32 since |raw2| < 2^43 => |raw2>>12| < 2^31) */
-    gte_emit_shift_sf64(e, ARM_R5, ARM_R3, ARM_R4, true);
+    /* r1 = raw2 >> 12 (from 44-bit sum, safe in s32 since |raw2| < 2^43 => |raw2>>12| < 2^31) */
+    gte_emit_shift_sf64(e, ARM_R1, ARM_R3, ARM_R4, true);
 
     /* RTPS/RTPT IR3 quirk: FLAG.22 tests (raw2 >> 12) against [-0x8000, 0x7FFF],
      * whereas IR3 value clamps MAC3 with actual lm! */
-    emit_ssat(e, ARM_CC_AL, ARM_R0, 16u, ARM_R5, 0u);
-    emit_cmp_reg(e, ARM_CC_AL, ARM_R0, ARM_R5);
+    emit_ssat(e, ARM_CC_AL, ARM_R0, 16u, ARM_R1, 0u);
+    emit_cmp_reg(e, ARM_CC_AL, ARM_R0, ARM_R1);
     gte_emit_flag_bit_cc(e, ARM_CC_NE, 22u);
 
-    if (lm) {
-        emit_usat(e, ARM_CC_AL, ARM_R0, 15u, ARM_R2, 0u);
-    } else {
-        emit_ssat(e, ARM_CC_AL, ARM_R0, 16u, ARM_R2, 0u);
+    if (write_final) {
+        if (lm) {
+            emit_usat(e, ARM_CC_AL, ARM_R0, 15u, ARM_R2, 0u);
+        } else {
+            emit_ssat(e, ARM_CC_AL, ARM_R0, 16u, ARM_R2, 0u);
+        }
+        emit_str_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(11u));
     }
-    emit_str_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(11u));
 
-    /* SZ3 = clamp(raw2 >> 12, 0..0xFFFF) -> r7, push SZ FIFO */
-    emit_usat(e, ARM_CC_AL, ARM_R7, 16u, ARM_R5, 0u);
-    emit_cmp_reg(e, ARM_CC_AL, ARM_R7, ARM_R5);
+    /* SZ3 = clamp(raw2 >> 12, 0..0xFFFF) -> r7, update SZ FIFO */
+    emit_usat(e, ARM_CC_AL, ARM_R7, 16u, ARM_R1, 0u);
+    emit_cmp_reg(e, ARM_CC_AL, ARM_R7, ARM_R1);
     gte_emit_flag_bit_cc(e, ARM_CC_NE, 18u);
 
-    emit_ldr_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(17u));
-    emit_ldr_imm(e, ARM_CC_AL, ARM_R1, JIT_REG_CPU, OFF_D(18u));
-    emit_ldr_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_D(19u));
-    emit_str_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(16u));
-    emit_str_imm(e, ARM_CC_AL, ARM_R1, JIT_REG_CPU, OFF_D(17u));
-    emit_str_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_D(18u));
-    emit_str_imm(e, ARM_CC_AL, ARM_R7, JIT_REG_CPU, OFF_D(19u));
+    if (is_rtpt) {
+        emit_str_imm(e, ARM_CC_AL, ARM_R7, JIT_REG_CPU, OFF_D(17u + v_idx));
+    } else {
+        emit_ldr_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(17u));
+        emit_ldr_imm(e, ARM_CC_AL, ARM_R1, JIT_REG_CPU, OFF_D(18u));
+        emit_ldr_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_D(19u));
+        emit_str_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(16u));
+        emit_str_imm(e, ARM_CC_AL, ARM_R1, JIT_REG_CPU, OFF_D(17u));
+        emit_str_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_D(18u));
+        emit_str_imm(e, ARM_CC_AL, ARM_R7, JIT_REG_CPU, OFF_D(19u));
+    }
 
-    /* UNR reciprocal division: r0 = H, r1 = SZ3 (r7), r2 = unr_table_ptr */
-    emit_ldr_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_C(26u));
-    emit_mov_reg(e, ARM_R1, ARM_R7);
-    emit_const(e, ARM_R2, (u32)(uintptr_t)jit_gte_unr_table_ptr());
-    emit_call(e, (const void *)(uintptr_t)jit_gte_div_unr_asm, false);
-    /* Returns r0 = q (0..0x1FFFF), r1 = overflow (0/1). Save q in r7. */
-    emit_mov_reg(e, ARM_R7, ARM_R0);
-    emit_cmp_imm_enc(e, ARM_CC_AL, ARM_R1, 0u);
-    gte_emit_flag_bit_cc(e, ARM_CC_NE, 17u);
+    /* Inline UNR reciprocal division: r7 = q (0..0x1FFFF), preserves r5=IR1, r6=IR2 */
+    gte_emit_unr_inline(e);
 
-    /* Screen projection X: px = (s64)OFX + (s64)q * (s16)IR1 */
+    /* Screen projection X: px = (s64)OFX + (s64)q * (s16)IR1 (r5) */
     emit_ldr_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_C(24u)); /* OFX */
-    emit_ldr_imm(e, ARM_CC_AL, ARM_R1, JIT_REG_CPU, OFF_D(9u));  /* IR1 */
-    emit_sxth(e, ARM_CC_AL, ARM_R1, ARM_R1, 0u);
     emit_mov_reg(e, ARM_R3, ARM_R2);
     emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R4, ARM_R2, ARM_SH_ASR, 31u);
-    emit_smlal(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R7, ARM_R1);
+    emit_smlal(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R7, ARM_R5);
     gte_emit_check_mac0(e, ARM_R3, ARM_R4);
     /* r0 = (s32)(px >> 16) (exact from 64-bit: |px| <= 2^31 + 2^32 < 2^34) */
     emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R0, ARM_R3, ARM_SH_LSR, 16u);
@@ -434,15 +505,15 @@ static void gte_emit_rtp_vertex(Emitter *e, u32 v_idx, bool sf12, bool lm, bool 
     emit_cmp_reg(e, ARM_CC_AL, ARM_R5, ARM_R0);
     gte_emit_flag_bit_cc(e, ARM_CC_NE, 14u);
 
-    /* Screen projection Y: py = (s64)OFY + (s64)q * (s16)IR2 */
+    /* Screen projection Y: py = (s64)OFY + (s64)q * (s16)IR2 (r6) */
     emit_ldr_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_C(25u)); /* OFY */
-    emit_ldr_imm(e, ARM_CC_AL, ARM_R1, JIT_REG_CPU, OFF_D(10u)); /* IR2 */
-    emit_sxth(e, ARM_CC_AL, ARM_R1, ARM_R1, 0u);
     emit_mov_reg(e, ARM_R3, ARM_R2);
     emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R4, ARM_R2, ARM_SH_ASR, 31u);
-    emit_smlal(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R7, ARM_R1);
+    emit_smlal(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R7, ARM_R6);
     gte_emit_check_mac0(e, ARM_R3, ARM_R4);
-    emit_str_imm(e, ARM_CC_AL, ARM_R3, JIT_REG_CPU, OFF_D(24u)); /* MAC0 = py (if !do_dq) */
+    if (!do_dq && write_final) {
+        emit_str_imm(e, ARM_CC_AL, ARM_R3, JIT_REG_CPU, OFF_D(24u)); /* MAC0 = py */
+    }
 
     emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R0, ARM_R3, ARM_SH_LSR, 16u);
     emit_alu_reg_sh(e, ARM_CC_AL, ARM_OP_ORR, 0u, ARM_R0, ARM_R0, ARM_R4, ARM_SH_LSL, 16u);
@@ -450,14 +521,21 @@ static void gte_emit_rtp_vertex(Emitter *e, u32 v_idx, bool sf12, bool lm, bool 
     emit_cmp_reg(e, ARM_CC_AL, ARM_R6, ARM_R0);
     gte_emit_flag_bit_cc(e, ARM_CC_NE, 13u);
 
-    /* Pack SXY2 = (SY2 << 16) | (SX2 & 0xFFFF) via ARMv6 PKHBT and push SXY FIFO */
+    /* Pack SXY = (SY << 16) | (SX & 0xFFFF) via ARMv6 PKHBT and update SXY FIFO */
     emit_pkhbt(e, ARM_CC_AL, ARM_R5, ARM_R5, ARM_R6, 16u);
-    emit_ldr_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(13u));
-    emit_ldr_imm(e, ARM_CC_AL, ARM_R1, JIT_REG_CPU, OFF_D(14u));
-    emit_str_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(12u));
-    emit_str_imm(e, ARM_CC_AL, ARM_R1, JIT_REG_CPU, OFF_D(13u));
-    emit_str_imm(e, ARM_CC_AL, ARM_R5, JIT_REG_CPU, OFF_D(14u));
-    emit_str_imm(e, ARM_CC_AL, ARM_R5, JIT_REG_CPU, OFF_D(15u));
+    if (is_rtpt) {
+        emit_str_imm(e, ARM_CC_AL, ARM_R5, JIT_REG_CPU, OFF_D(12u + v_idx));
+        if (v_idx == 2u) {
+            emit_str_imm(e, ARM_CC_AL, ARM_R5, JIT_REG_CPU, OFF_D(15u));
+        }
+    } else {
+        emit_ldr_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(13u));
+        emit_ldr_imm(e, ARM_CC_AL, ARM_R1, JIT_REG_CPU, OFF_D(14u));
+        emit_str_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(12u));
+        emit_str_imm(e, ARM_CC_AL, ARM_R1, JIT_REG_CPU, OFF_D(13u));
+        emit_str_imm(e, ARM_CC_AL, ARM_R5, JIT_REG_CPU, OFF_D(14u));
+        emit_str_imm(e, ARM_CC_AL, ARM_R5, JIT_REG_CPU, OFF_D(15u));
+    }
 
     /* Depth cueing (RTPS and V2 of RTPT): dq = (s64)DQB + (s16)DQA * (s64)q */
     if (do_dq) {
@@ -675,8 +753,8 @@ static void gte_emit_nc_vertex(Emitter *e, u32 v, u32 mode, bool sf12, bool lm) 
  */
 u32 jit_gte_inline_words(u32 opcode) {
     switch (opcode & 0x3Fu) {
-        case 0x01u: return 166u;            /* RTPS  (150) */
-        case 0x06u: return 45u;             /* NCLIP (29)  */
+        case 0x01u: return 200u;            /* RTPS  (inline UNR) */
+        case 0x06u: return 48u;             /* NCLIP (compact r0-r5, r8) */
         case 0x0Cu: return 65u;             /* OP    (49)  */
         case 0x10u: case 0x11u: return 136u;/* DPCS / INTPL (120) */
         case 0x12u: return 89u;             /* MVMVA (73)  */
@@ -691,11 +769,29 @@ u32 jit_gte_inline_words(u32 opcode) {
         case 0x29u: return 145u;            /* DCPL  (129) */
         case 0x2Au: return 318u;            /* DPCT  (302) */
         case 0x2Du: case 0x2Eu: return 50u; /* AVSZ3 / AVSZ4 (34) */
-        case 0x30u: return 374u;            /* RTPT  (358) */
+        case 0x30u: return 400u;            /* RTPT  (inline UNR, dead-store & FIFO fold) */
         case 0x3Du: return 80u;             /* GPF   (64)  */
         case 0x3Eu: return 109u;            /* GPL   (93)  */
         case 0x3Fu: return 487u;            /* NCCT  (471) */
         default:    return 24u;             /* C helper call */
+    }
+}
+
+u8 jit_gte_clobber_slot_mask(u32 opcode) {
+    if (!jit_can_inline_gte(opcode)) {
+        return 0u; /* C fallback call preserves r4-r8 and emit_call preserves r12/lr */
+    }
+    switch (opcode & 0x3Fu) {
+        case 0x28u:             /* SQR: r0-r2, r8 */
+            return 0x10u;       /* r8 */
+        case 0x2Du: case 0x2Eu: /* AVSZ3 / AVSZ4: r0-r4, r8 */
+            return 0x11u;       /* r4, r8 */
+        case 0x06u:             /* NCLIP: r0-r5, r8 */
+        case 0x3Du:             /* GPF: r0-r5, r8 */
+        case 0x3Eu:             /* GPL: r0-r5, r8 */
+            return 0x13u;       /* r4, r5, r8 */
+        default:
+            return 0x1Fu;       /* r4-r8 */
     }
 }
 
@@ -727,27 +823,28 @@ bool jit_emit_gte_inline(Emitter *e, u32 opcode) {
     }
 
     switch (fn) {
-        case 0x06u: { /* NCLIP: MAC0 = SX0*(SY1-SY2) + SX1*(SY2-SY0) + SX2*(SY0-SY1) */
+        case 0x06u: { /* NCLIP: MAC0 = SX0*(SY1-SY2) + SX1*(SY2-SY0) + SX2*(SY0-SY1); clobbers r0-r5, r8 */
             emit_const(e, GTE_REG_FLAG, 0u);
-            emit_ldr_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(12u)); /* SXY0 */
             emit_ldr_imm(e, ARM_CC_AL, ARM_R1, JIT_REG_CPU, OFF_D(13u)); /* SXY1 */
             emit_ldr_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_D(14u)); /* SXY2 */
 
-            /* r5 = SY1 - SY2, r6 = SY2 - SY0, r7 = SY0 - SY1 (exact s32) */
             emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R5, ARM_R1, ARM_SH_ASR, 16u);
-            emit_alu_reg_sh(e, ARM_CC_AL, ARM_OP_SUB, 0u, ARM_R5, ARM_R5, ARM_R2, ARM_SH_ASR, 16u);
-            emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R6, ARM_R2, ARM_SH_ASR, 16u);
-            emit_alu_reg_sh(e, ARM_CC_AL, ARM_OP_SUB, 0u, ARM_R6, ARM_R6, ARM_R0, ARM_SH_ASR, 16u);
-            emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R7, ARM_R0, ARM_SH_ASR, 16u);
-            emit_alu_reg_sh(e, ARM_CC_AL, ARM_OP_SUB, 0u, ARM_R7, ARM_R7, ARM_R1, ARM_SH_ASR, 16u);
-
+            emit_alu_reg_sh(e, ARM_CC_AL, ARM_OP_SUB, 0u, ARM_R5, ARM_R5, ARM_R2, ARM_SH_ASR, 16u); /* SY1 - SY2 */
+            emit_ldr_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(12u)); /* SXY0 */
             emit_sxth(e, ARM_CC_AL, ARM_R0, ARM_R0, 0u); /* SX0 */
-            emit_sxth(e, ARM_CC_AL, ARM_R1, ARM_R1, 0u); /* SX1 */
-            emit_sxth(e, ARM_CC_AL, ARM_R2, ARM_R2, 0u); /* SX2 */
-
             emit_smull(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R0, ARM_R5);
-            emit_smlal(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R1, ARM_R6);
-            emit_smlal(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R2, ARM_R7);
+
+            emit_ldr_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(12u)); /* reload SXY0 */
+            emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R5, ARM_R2, ARM_SH_ASR, 16u);
+            emit_alu_reg_sh(e, ARM_CC_AL, ARM_OP_SUB, 0u, ARM_R5, ARM_R5, ARM_R0, ARM_SH_ASR, 16u); /* SY2 - SY0 */
+            emit_sxth(e, ARM_CC_AL, ARM_R2, ARM_R1, 0u); /* SX1 */
+            emit_smlal(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R2, ARM_R5);
+
+            emit_shift_imm(e, ARM_CC_AL, 0u, ARM_R5, ARM_R0, ARM_SH_ASR, 16u);
+            emit_alu_reg_sh(e, ARM_CC_AL, ARM_OP_SUB, 0u, ARM_R5, ARM_R5, ARM_R1, ARM_SH_ASR, 16u); /* SY0 - SY1 */
+            emit_ldr_imm(e, ARM_CC_AL, ARM_R2, JIT_REG_CPU, OFF_D(14u)); /* reload SXY2 */
+            emit_sxth(e, ARM_CC_AL, ARM_R2, ARM_R2, 0u); /* SX2 */
+            emit_smlal(e, ARM_CC_AL, ARM_R3, ARM_R4, ARM_R2, ARM_R5);
 
             gte_emit_check_mac0(e, ARM_R3, ARM_R4);
             emit_str_imm(e, ARM_CC_AL, ARM_R3, JIT_REG_CPU, OFF_D(24u));
@@ -796,11 +893,14 @@ bool jit_emit_gte_inline(Emitter *e, u32 opcode) {
             gte_emit_guard_c3(e, 5u, lbl_bounce);
             emit_const(e, GTE_REG_FLAG, 0u);
             if (fn == 0x01u) {
-                gte_emit_rtp_vertex(e, 0u, sf12, lm, true);
+                gte_emit_rtp_vertex(e, 0u, sf12, lm, true, false);
             } else {
-                gte_emit_rtp_vertex(e, 0u, sf12, lm, false);
-                gte_emit_rtp_vertex(e, 1u, sf12, lm, false);
-                gte_emit_rtp_vertex(e, 2u, sf12, lm, true);
+                /* Collapsed SZ FIFO: final SZ0 = initial SZ3 (after guard passes!) */
+                emit_ldr_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(19u));
+                emit_str_imm(e, ARM_CC_AL, ARM_R0, JIT_REG_CPU, OFF_D(16u));
+                gte_emit_rtp_vertex(e, 0u, sf12, lm, false, true);
+                gte_emit_rtp_vertex(e, 1u, sf12, lm, false, true);
+                gte_emit_rtp_vertex(e, 2u, sf12, lm, true,  true);
             }
             gte_emit_epilogue(e, true, lbl_bounce, opcode);
             return true;

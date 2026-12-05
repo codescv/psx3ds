@@ -1786,6 +1786,58 @@ static int test_diff_openbios_epilogue_and_next_pc(void) {
 /* ============================================================================
  * Test 4: Microbenchmark (Oracle vs Cached Interpreter vs ARM11 JIT)
  * ============================================================================ */
+static int test_diff_load_delay_and_cpsr_branch(PsxSystem *unused_sys) {
+    (void)unused_sys;
+    const u32 base = 0x80014000u;
+    const u32 loop_top = base + 12u;
+    const u32 code[] = {
+        /* 0: */ M_LUI(R_T0, 0x8001u),
+        /* 1: */ M_ORI(R_T0, R_T0, 0x5000u), /* data base */
+        /* 2: */ M_ORI(R_S0, R_ZERO, 6u),    /* counter */
+        /* 3: loop_top */
+        M_LW(R_S1, 0u, R_T0),                /* independent load (elide candidate) */
+        M_ADDIU(R_S2, R_ZERO, 100),          /* does NOT read s1 */
+        M_ADDU(R_S3, R_S1, R_S2),            /* reads s1 */
+        M_LW(R_S4, 4u, R_T0),                /* hazard: next insn reads s4 */
+        M_ADDU(R_S5, R_S4, R_S3),            /* sees OLD s4, then commits new s4 */
+        M_LW(R_S6, 8u, R_T0),                /* followed by BGEZ that reads s6 */
+        M_BGEZ(R_S6, 2),                     /* reads OLD s6 (load delay!), DS = ADDIU */
+        M_ADDIU(R_S0, R_S0, -1),             /* CPSR-preserving delay slot! */
+        M_ADDIU(R_S7, R_S7, 1),              /* executed only if !taken */
+        M_BNE(R_S0, R_ZERO, (s32)(loop_top - (base + 13u * 4u)) / 4), /* -> loop_top */
+        M_ADDIU(R_T1, R_S1, 7),              /* CPSR-preserving delay slot! */
+        M_BLEZ(R_S6, 2),                     /* tests new s6 (<0), DS = SLTI (clobbers CPSR) */
+        M_SLTI(R_T2, R_S0, 1),
+        M_ADDIU(R_S7, R_S7, 10),             /* skipped since s6 == -1 <= 0 */
+        M_BGTZ(R_S4, 2),                     /* DS = XORI (preserves CPSR) */
+        M_XORI(R_T3, R_T1, 0x15u),
+        M_ADDIU(R_S7, R_S7, 20),             /* skipped since s4 > 0 */
+        /* halt */
+        M_BEQ(R_ZERO, R_ZERO, -1),
+        M_NOP
+    };
+    const u32 n_words = (u32)(sizeof(code) / sizeof(code[0]));
+    const u32 halt_va = base + (n_words - 2u) * 4u;
+
+    for (int i = 0; i < 3; ++i) {
+        test_sys_prepare(&g_sys[i], base);
+        write_code(&g_sys[i], 0x14000u, code, n_words);
+        u32 w0 = 0x00000011u, w1 = 0x00000022u, w2 = 0xFFFFFFFFu;
+        memcpy(g_sys[i].bus.ram + 0x15000u, &w0, 4u);
+        memcpy(g_sys[i].bus.ram + 0x15004u, &w1, 4u);
+        memcpy(g_sys[i].bus.ram + 0x15008u, &w2, 4u);
+        g_sys[i].cpu.gpr[R_S4] = 5u;
+        g_sys[i].cpu.gpr[R_S6] = 3u;
+        g_sys[i].cpu.gpr[R_S7] = 0u;
+        if (i == 0) {
+            run_oracle_until_halt(&g_sys[0], halt_va, 2000u);
+        } else {
+            run_engine_until_halt(&g_sys[i], i == 2, halt_va, 2000, 10u);
+        }
+    }
+    return compare_three_engines("load_delay_cpsr_branch", halt_va, 0x15000u, 16u);
+}
+
 static int test_microbenchmark(void) {
     /*
      * Compute + RAM + call benchmark (~750,000 guest instructions):
@@ -1926,6 +1978,7 @@ int main(void) {
     if (test_diff_subpage_smc() != 0) return 1;
     if (test_rwx_inplace_exhaustion() != 0) return 1;
     if (test_diff_openbios_epilogue_and_next_pc() != 0) return 1;
+    if (test_diff_load_delay_and_cpsr_branch(&g_sys[0]) != 0) return 1;
     if (test_microbenchmark() != 0) return 1;
 
     for (int i = 0; i < 3; ++i) {

@@ -114,11 +114,13 @@ typedef struct GpuHwState {
     C3D_Tex           white_tex;
     bool              white_tex_ready;
     const C3D_Tex    *cur_tex;        /* C3D_Tex* currently bound on TU0, NULL = unknown */
+    u8                cur_tex_fmt;    /* GPU_TEXCOLOR programmed on TU0, 0xFF = unknown */
     u8                cur_tev;        /* GpuHwTexMode currently programmed, 0xFF = unknown */
     u8                cur_stencil;    /* effective stencil_mode programmed, 0xFF = unknown */
     u8                cur_alpha_mode; /* GpuHwAlphaMode programmed, 0xFF = unknown */
     u8                cur_abr;        /* ABR blend mode or 0xFE when opaque, 0xFF = unknown */
     u8                cur_sc_valid;   /* 1 if cur_sc_* holds current VRAM scissor state */
+    bool              fast_draw_primed; /* citro3d state synced for direct PICA cmdbuf batches */
     u16               cur_sc_x0, cur_sc_y0, cur_sc_x1, cur_sc_y1;
     u16               cur_uv_w, cur_uv_h;
     u32               gpu_frame_id;   /* incremented at every C3D_FrameBegin */
@@ -272,11 +274,13 @@ static void configure_common_pipeline(GpuHwState *st) {
     C3D_CullFace(GPU_CULL_NONE);
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
     st->cur_tex = NULL;
+    st->cur_tex_fmt = 0xFFu;
     st->cur_tev = 0xFFu; /* force PICA200 state re-programming on next batch */
     st->cur_stencil = 0xFFu;
     st->cur_alpha_mode = 0xFFu;
     st->cur_abr = 0xFFu;
     st->cur_sc_valid = 0u;
+    st->fast_draw_primed = false;
     st->cur_uv_w = 0u;
     st->cur_uv_h = 0u;
 }
@@ -326,6 +330,8 @@ static void submit_frame(GpuHwState *st) {
         }
         st->in_frame = false;
         st->on_vram_rt = false;
+        st->fast_draw_primed = false;
+        st->cur_tex_fmt = 0xFFu;
     }
 }
 
@@ -434,10 +440,7 @@ static void apply_stencil_state(GpuHwState *st, u8 stencil_mode) {
  * 255 under GPU_REPEAT). A 1/64-texel nudge on both axes makes both behave as floor().
  * UVs are in 1/16-texel fixed point (HW_UV_SHIFT).
  */
-static void set_uv_transform(GpuHwState *st, u32 tex_w, u32 tex_h) {
-    if (st->cur_uv_w == (u16)tex_w && st->cur_uv_h == (u16)tex_h) {
-        return;
-    }
+static __attribute__((noinline)) void set_uv_transform_slow(GpuHwState *st, u32 tex_w, u32 tex_h) {
     st->cur_uv_w = (u16)tex_w;
     st->cur_uv_h = (u16)tex_h;
     float inv_w = 1.0f / (float)(tex_w << HW_UV_SHIFT);
@@ -446,6 +449,13 @@ static void set_uv_transform(GpuHwState *st, u32 tex_w, u32 tex_h) {
     float nudge_t = (1.0f / 64.0f) / (float)tex_h;
     C3D_FVUnifSet(GPU_VERTEX_SHADER, st->u_uv_scale, inv_w, -inv_h, 0.0f, 0.0f);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, st->u_uv_bias, nudge_s, 1.0f - nudge_t, 0.0f, 0.0f);
+}
+
+static inline void set_uv_transform(GpuHwState *st, u32 tex_w, u32 tex_h) {
+    if (PSX_LIKELY(st->cur_uv_w == (u16)tex_w && st->cur_uv_h == (u16)tex_h)) {
+        return;
+    }
+    set_uv_transform_slow(st, tex_w, tex_h);
 }
 
 static void configure_tev_mode(GpuHwState *st, GpuHwTexMode mode) {
@@ -514,6 +524,60 @@ static __attribute__((noinline)) void flush_batch(GpuHwState *st) {
         return;
     }
 
+    GpuHwTexMode eff_tev = (k->tex_mode == HW_TEX_ANY) ? HW_TEX_FUSED : (GpuHwTexMode)k->tex_mode;
+    u8 eff_stencil = st->has_stencil ? (u8)(k->stencil_mode & 3u) : 0xFEu;
+    bool is_semi = (k->alpha_mode == HW_ALPHA_SEMI_NOTEST ||
+                    k->alpha_mode == HW_ALPHA_SEMI_ALL_STP);
+    u8 need_abr = is_semi ? (u8)(k->abr & 3u) : 0xFEu;
+
+    /* Fast path: steady-state 256x256 TexCache batch in open VRAM pass skips C3Di_UpdateContext + 10x GPUCMD_Add */
+    if (PSX_LIKELY(st->fast_draw_primed &&
+                   k->tex_slot >= 0 && k->tex_slot < (s16)GPU_HW_TEXCACHE_SLOTS &&
+                   (GpuHwAlphaMode)k->alpha_mode != HW_ALPHA_SEMI_MIXED &&
+                   st->cur_sc_valid &&
+                   st->cur_sc_x0 == k->sc_x0 && st->cur_sc_y0 == k->sc_y0 &&
+                   st->cur_sc_x1 == k->sc_x1 && st->cur_sc_y1 == k->sc_y1 &&
+                   st->cur_uv_w == GPU_HW_TEXPAGE_DIM && st->cur_uv_h == GPU_HW_TEXPAGE_DIM &&
+                   st->cur_tev == (u8)eff_tev &&
+                   st->cur_stencil == eff_stencil &&
+                   st->cur_alpha_mode == k->alpha_mode &&
+                   st->cur_abr == need_abr &&
+                   st->texcache.slots[k->tex_slot].hw_tex != NULL &&
+                   st->texcache.slots[k->tex_slot].hw_phys_shr3 != 0u &&
+                   gpuCmdBuf != NULL && gpuCmdBufOffset + 28u <= gpuCmdBufSize)) {
+        const GpuTexSlot *ts = &st->texcache.slots[k->tex_slot];
+        const C3D_Tex *bind_tex = (const C3D_Tex *)ts->hw_tex;
+        u32 *p = gpuCmdBuf + gpuCmdBufOffset;
+        if (bind_tex != st->cur_tex) {
+            *p++ = ts->hw_phys_shr3;
+            *p++ = GPUCMD_HEADER(0, 0xF, GPUREG_TEXUNIT0_ADDR1);
+            if (ts->hw_fmt != st->cur_tex_fmt) {
+                *p++ = (u32)ts->hw_fmt;
+                *p++ = GPUCMD_HEADER(0, 0xF, GPUREG_TEXUNIT0_TYPE);
+                st->cur_tex_fmt = ts->hw_fmt;
+            }
+            *p++ = 0x00010000u;
+            *p++ = GPUCMD_HEADER(0, 0x4, GPUREG_TEXUNIT_CONFIG);
+            st->cur_tex = bind_tex;
+        }
+        *p++ = 1u;              *p++ = GPUCMD_HEADER(0, 0xF, GPUREG_RESTART_PRIMITIVE);
+        *p++ = 0x80000000u;     *p++ = GPUCMD_HEADER(0, 0xF, GPUREG_INDEXBUFFER_CONFIG);
+        *p++ = st->batch_count; *p++ = GPUCMD_HEADER(0, 0xF, GPUREG_NUMVERTICES);
+        *p++ = st->batch_first; *p++ = GPUCMD_HEADER(0, 0xF, GPUREG_VERTEX_OFFSET);
+        *p++ = 1u;              *p++ = GPUCMD_HEADER(0, 0x1, GPUREG_GEOSTAGE_CONFIG2);
+        *p++ = 0u;              *p++ = GPUCMD_HEADER(0, 0x1, GPUREG_START_DRAW_FUNC0);
+        *p++ = 1u;              *p++ = GPUCMD_HEADER(0, 0xF, GPUREG_DRAWARRAYS);
+        *p++ = 1u;              *p++ = GPUCMD_HEADER(0, 0x1, GPUREG_START_DRAW_FUNC0);
+        *p++ = 0u;              *p++ = GPUCMD_HEADER(0, 0x1, GPUREG_GEOSTAGE_CONFIG2);
+        *p++ = 1u;              *p++ = GPUCMD_HEADER(0, 0xF, GPUREG_VTX_FUNC);
+        gpuCmdBufOffset = (u32)(p - gpuCmdBuf);
+        st->n_draw_calls++;
+        if (st->sys) st->sys->stats.gpu_batches++;
+        st->batch_first = st->ring_pos;
+        st->batch_count = 0u;
+        return;
+    }
+
     /*
      * On unrotated 1024x512 vram_rt with Mtx_Ortho(0, 1024, 512, 0):
      *   PSX y = 0 is at NDC y = +1 (PICA framebuffer y = 511),
@@ -559,7 +623,7 @@ static __attribute__((noinline)) void flush_batch(GpuHwState *st) {
     }
     set_uv_transform(st, uv_w, uv_h);
 
-    configure_tev_mode(st, k->tex_mode == HW_TEX_ANY ? HW_TEX_FUSED : (GpuHwTexMode)k->tex_mode);
+    configure_tev_mode(st, eff_tev);
     apply_stencil_state(st, k->stencil_mode);
 
     /* (vertex D-cache is flushed once per frame submission, see flush_vtx_dcache) */
@@ -580,10 +644,8 @@ static __attribute__((noinline)) void flush_batch(GpuHwState *st) {
         if (st->sys) st->sys->stats.gpu_batches += 2u;
         st->cur_alpha_mode = 0xFFu;
         st->cur_abr = 0xFFu;
+        st->fast_draw_primed = false;
     } else {
-        bool is_semi = (k->alpha_mode == HW_ALPHA_SEMI_NOTEST ||
-                        k->alpha_mode == HW_ALPHA_SEMI_ALL_STP);
-        u8 need_abr = is_semi ? (u8)(k->abr & 3u) : 0xFEu;
         if (st->cur_alpha_mode != k->alpha_mode || st->cur_abr != need_abr) {
             switch ((GpuHwAlphaMode)k->alpha_mode) {
                 case HW_ALPHA_OPAQUE_NOTEST:
@@ -610,6 +672,12 @@ static __attribute__((noinline)) void flush_batch(GpuHwState *st) {
         C3D_DrawArrays(GPU_TRIANGLES, first, count);
         st->n_draw_calls++;
         if (st->sys) st->sys->stats.gpu_batches++;
+        if (k->tex_slot >= 0 && k->tex_slot < (s16)GPU_HW_TEXCACHE_SLOTS) {
+            st->cur_tex_fmt = st->texcache.slots[k->tex_slot].hw_fmt;
+            st->fast_draw_primed = true;
+        } else {
+            st->fast_draw_primed = false;
+        }
     }
 
     st->batch_first = st->ring_pos;
@@ -1213,6 +1281,19 @@ static __attribute__((noinline)) const GpuTexSlot *resolve_tex_slow(
  * the PS1 does not rasterize. Uses hardware VFPv2 reciprocal float division (all inputs stay
  * exact within IEEE-754 float32's 24-bit mantissa).
  */
+static __attribute__((noinline)) void tri_uv_div_slow(
+    s32 nu, s32 nv, s32 det, s32 *cu, s32 *cv) {
+    float inv_det = 1.0f / (float)det;
+    if (nu != 0) {
+        float q = (float)nu * inv_det;
+        *cu -= (s32)(q >= 0.0f ? (q + 0.5f) : (q - 0.5f));
+    }
+    if (nv != 0) {
+        float q = (float)nv * inv_det;
+        *cv -= (s32)(q >= 0.0f ? (q + 0.5f) : (q - 0.5f));
+    }
+}
+
 static bool tri_uv_to_hw(const GpuVertex *const vtx[3], const s16 u_in[3], const s16 v_in[3],
                          s16 u_out[3], s16 v_out[3]) {
     s32 dbx = (s32)vtx[1]->x - (s32)vtx[0]->x, dby = (s32)vtx[1]->y - (s32)vtx[0]->y;
@@ -1231,14 +1312,22 @@ static bool tri_uv_to_hw(const GpuVertex *const vtx[3], const s16 u_in[3], const
     s32 cu = HW_UV_HALF;
     s32 cv = HW_UV_HALF;
     if (nu != 0 || nv != 0) {
-        float inv_det = 1.0f / (float)det;
-        if (nu != 0) {
-            float q = (float)nu * inv_det;
-            cu -= (s32)(q >= 0.0f ? (q + 0.5f) : (q - 0.5f));
-        }
-        if (nv != 0) {
-            float q = (float)nv * inv_det;
-            cv -= (s32)(q >= 0.0f ? (q + 0.5f) : (q - 0.5f));
+        u32 d  = (u32)(det < 0 ? -det : det);
+        u32 u2 = (u32)(nu < 0 ? -nu : nu) << 1;
+        u32 v2 = (u32)(nv < 0 ? -nv : nv) << 1;
+        u32 d5 = d * 5u;
+        if (PSX_LIKELY(u2 < d5 && v2 < d5)) {
+            u32 d3 = d * 3u;
+            if (u2 >= d) {
+                s32 mag = (u2 < d3) ? 1 : 2;
+                cu -= ((nu ^ det) < 0) ? -mag : mag;
+            }
+            if (v2 >= d) {
+                s32 mag = (v2 < d3) ? 1 : 2;
+                cv -= ((nv ^ det) < 0) ? -mag : mag;
+            }
+        } else {
+            tri_uv_div_slow(nu, nv, det, &cu, &cv);
         }
     }
     for (u32 i = 0; i < 3u; ++i) {
@@ -1513,7 +1602,8 @@ static void hw_draw(void *self, const GpuPrim *p, const GpuDrawEnv *env_in) {
                 if (v_coords[i] < v_lo) v_lo = v_coords[i];
                 if (v_coords[i] > v_hi) v_hi = v_coords[i];
             }
-            alpha_cls = gpu_tex_tiles_classify(&slot->tiles, u_lo, v_lo, u_hi, v_hi);
+            alpha_cls = gpu_tex_tiles_classify(&st->texcache.slot_tiles[tex_slot_idx],
+                                               u_lo, v_lo, u_hi, v_hi);
             if (alpha_cls == GPU_TEX_ALPHA_MIXED && !slot_rgba8) {
                 alpha_cls = GPU_TEX_ALPHA_ALL_STP; /* 1-bit alpha: STP split unavailable */
             }
@@ -1580,8 +1670,6 @@ static void hw_draw(void *self, const GpuPrim *p, const GpuDrawEnv *env_in) {
                     s32 det = ((s32)tv[1]->x - tv[0]->x) * ((s32)tv[2]->y - tv[0]->y) -
                               ((s32)tv[2]->x - tv[0]->x) * ((s32)tv[1]->y - tv[0]->y);
                     ok[t] = (det != 0);
-                    memset(hu[t], 0, sizeof(hu[t]));
-                    memset(hv[t], 0, sizeof(hv[t]));
                 }
                 n_emit += ok[t] ? 3u : 0u;
             }
@@ -1599,7 +1687,9 @@ static void hw_draw(void *self, const GpuPrim *p, const GpuDrawEnv *env_in) {
                     u8 vr = per_vtx_col ? p->v[i].r : r0;
                     u8 vg = per_vtx_col ? p->v[i].g : g0;
                     u8 vb = per_vtx_col ? p->v[i].b : b0;
-                    write_hw_vtx(&v[out_i++], p->v[i].x, p->v[i].y, hu[t][k], hv[t][k],
+                    s16 u_v = textured ? hu[t][k] : 0;
+                    s16 v_v = textured ? hv[t][k] : 0;
+                    write_hw_vtx(&v[out_i++], p->v[i].x, p->v[i].y, u_v, v_v,
                                  vr, vg, vb, va);
                 }
             }
@@ -1841,6 +1931,8 @@ static bool hw_gpu_owned(void) {
 static void hw_abandon_frame(GpuHwState *st) {
     st->in_frame = false;
     st->on_vram_rt = false;
+    st->fast_draw_primed = false;
+    st->cur_tex_fmt = 0xFFu;
     st->has_disp_vblank = false;
     st->skipped_prev_vb = false;
     next_vtx_ring(st);
@@ -1912,6 +2004,8 @@ static void hw_present(void *self, const GpuDisplay *d) {
     C3D_RenderTargetClear(st->top_rt, C3D_CLEAR_COLOR, 0x000000FFu, 0u);
     C3D_FrameDrawOn(st->top_rt);
     st->on_vram_rt = false;
+    st->fast_draw_primed = false;
+    st->cur_tex_fmt = 0xFFu;
 
     if (!blank && st->ring_pos + 6u <= GPU_HW_VTX_RING_VERTS) {
         configure_common_pipeline(st);

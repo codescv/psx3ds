@@ -121,7 +121,7 @@ static bool scan_terminates_immediately(u32 insn) {
 }
 
 /* Conservatively true if `insn` could read MIPS GPR `reg` on either read port */
-static bool scan_insn_reads_gpr(u32 insn, u32 reg) {
+bool jit_insn_reads_gpr(u32 insn, u32 reg) {
     if (reg == 0u) {
         return false;
     }
@@ -542,7 +542,7 @@ static void scan_check_ds_load(const PsxSystem *sys, u32 start_pc, JitScanResult
             out->block_flags |= JB_ENDS_LOAD_DS;
             return;
         }
-        if (scan_insn_reads_gpr(t_insn, ld_rt)) {
+        if (jit_insn_reads_gpr(t_insn, ld_rt)) {
             out->block_flags |= JB_ENDS_LOAD_DS;
             return;
         }
@@ -831,7 +831,14 @@ void jit_scan_block_limit(const PsxSystem *sys, u32 start_pc, u32 max_insns, Jit
         scores[r] = reads[r] + 2u * writes[r];
     }
 
-    for (u32 s = 0u; s < JIT_NUM_SLOTS; ++s) {
+    static const u8 k_slot_order_default[JIT_NUM_SLOTS] = { 0u, 1u, 2u, 3u, 4u, 5u, 6u };
+    /* For GTE blocks, place hottest GPRs in r12 (5) & lr (6) which survive ALL inline GTE ops,
+     * then r7 (3) & r6 (2) which survive NCLIP/AVSZ3/AVSZ4/GPF/GPL/SQR, then r5 (1), r4 (0), r8 (4). */
+    static const u8 k_slot_order_gte[JIT_NUM_SLOTS] = { 5u, 6u, 3u, 2u, 1u, 0u, 4u };
+    const u8 *slot_order = ((out->block_flags & JB_HAS_GTE) != 0u) ? k_slot_order_gte : k_slot_order_default;
+
+    for (u32 i = 0u; i < JIT_NUM_SLOTS; ++i) {
+        u32 s = slot_order[i];
         u32 best_reg = 0u;
         u32 best_score = 0u;
         for (u32 r = 1u; r < 32u; ++r) {
@@ -954,8 +961,11 @@ void jit_ra_spill_and_invalidate_all(Emitter *e, JitRegAlloc *ra) {
     }
 }
 
-void jit_ra_spill_and_invalidate_r4_r8(Emitter *e, JitRegAlloc *ra) {
-    for (u32 s = 0u; s < 5u; ++s) {
+void jit_ra_spill_and_invalidate_mask(Emitter *e, JitRegAlloc *ra, u8 slot_mask) {
+    for (u32 s = 0u; s < JIT_NUM_SLOTS; ++s) {
+        if ((slot_mask & (1u << s)) == 0u) {
+            continue;
+        }
         if (ra->slot_to_mips[s] > 0 && ra->state[s] == SLOT_DIRTY) {
             u32 mips_reg = (u32)ra->slot_to_mips[s];
             emit_str_imm(e, ARM_CC_AL, k_jit_slot_regs[s], JIT_REG_CPU,
@@ -963,4 +973,8 @@ void jit_ra_spill_and_invalidate_r4_r8(Emitter *e, JitRegAlloc *ra) {
         }
         ra->state[s] = SLOT_UNLOADED;
     }
+}
+
+void jit_ra_spill_and_invalidate_r4_r8(Emitter *e, JitRegAlloc *ra) {
+    jit_ra_spill_and_invalidate_mask(e, ra, 0x1Fu);
 }

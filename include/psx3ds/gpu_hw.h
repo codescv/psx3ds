@@ -66,11 +66,12 @@ typedef struct GpuTexSlot {
     u32              clut_row_bit;
 
     u32              last_frame;  /* GPU frame id that last referenced this slot (0 = never) */
-    GpuTexTileMasks  tiles;       /* per-8x8-tile STP=0 / STP=1 presence */
 
     void            *pixels;      /* Morton-tiled pixel buffer (u16 RGBA5551 or u32 RGBA8) */
     u32              pixel_bytes;
     void            *hw_tex;      /* C3D_Tex* on 3DS (NULL on T2/T3 host builds) */
+    u32              hw_phys_shr3;/* osConvertVirtToPhys(hw_tex->data) >> 3 on 3DS */
+    u8               hw_fmt;      /* GPU_TEXCOLOR format cached for fast TU0 switch */
 } GpuTexSlot;
 
 typedef struct GpuTexCache {
@@ -86,6 +87,8 @@ typedef struct GpuTexCache {
     u32        bytes_alloc; /* pixel storage currently allocated across all slots */
     u32        byte_budget; /* never allocate NEW slot storage beyond this (LINEAR RAM cap) */
     u8         fast_idx[GPU_HW_TEXCACHE_HINT_SIZE]; /* 2-probe O(1) lookup hint table (0xFF = empty) */
+    /* Out-of-line per-slot 8x8-tile STP masks (keeps GpuTexSlot small & L1-cache resident) */
+    GpuTexTileMasks slot_tiles[GPU_HW_TEXCACHE_SLOTS];
 } GpuTexCache;
 
 /* --------------------------------------------------------------------------
