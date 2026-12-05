@@ -313,8 +313,11 @@ static void begin_frame(GpuHwState *st, u8 flags) {
  */
 static void flush_vtx_dcache(GpuHwState *st) {
     if (st->ring_pos > st->vtx_flush_from) {
-        GSPGPU_FlushDataCache(&st->vbo_ring[st->cur_ring][st->vtx_flush_from],
-                              (st->ring_pos - st->vtx_flush_from) * sizeof(GpuHwVertex));
+        u8 *ptr = (u8 *)&st->vbo_ring[st->cur_ring][st->vtx_flush_from];
+        u32 bytes = (st->ring_pos - st->vtx_flush_from) * (u32)sizeof(GpuHwVertex);
+        if (R_FAILED(svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)(uintptr_t)ptr, bytes))) {
+            GSPGPU_FlushDataCache(ptr, bytes);
+        }
     }
     st->vtx_flush_from = st->ring_pos;
 }

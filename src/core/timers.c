@@ -18,6 +18,7 @@
 
 /* Internal HBlank phase flag stored in bit 16 of line_frac_q16 (low 16 bits are Q16 frac) */
 #define TMR_LINE_IN_HBLANK    (1u << 16)
+#define TMR_POLL_RA_NONE      0xFFFFFFFFu
 
 PSX_INLINE u32 tmr_width_mask(u32 width) {
     if (width == 1u) {
@@ -559,13 +560,20 @@ static u32 timers_mmio_read(PsxSystem *sys, u32 addr, u32 width) {
             psx_tick_t now = sched_now(sys);
             u32 gte_sum = sys->stats.gte_inline + sys->stats.gte_helper;
             u32 cur_ra = sys->cpu.gpr[31];
-            if (sys->timers.poll_t1_streak > 0u &&
-                cur_val == sys->timers.poll_t1_val &&
-                gte_sum == sys->timers.poll_t1_gte &&
-                cur_ra == sys->timers.poll_t1_ra &&
-                (u32)(now - sys->timers.poll_t1_last_cyc) <= 240u) {
+            bool base_ok = (sys->timers.poll_t1_streak > 0u) &&
+                           (cur_val == sys->timers.poll_t1_val) &&
+                           (gte_sum == sys->timers.poll_t1_gte) &&
+                           ((u32)(now - sys->timers.poll_t1_last_cyc) <= 240u);
+            if (base_ok && (cur_ra == sys->timers.poll_t1_ra0 ||
+                            cur_ra == sys->timers.poll_t1_ra1 ||
+                            sys->timers.poll_t1_ra1 == TMR_POLL_RA_NONE)) {
+                if (cur_ra != sys->timers.poll_t1_ra0 &&
+                    sys->timers.poll_t1_ra1 == TMR_POLL_RA_NONE) {
+                    sys->timers.poll_t1_ra1 = cur_ra;
+                }
                 sys->timers.poll_t1_streak++;
-                if (sys->timers.poll_t1_streak >= 4u) {
+                u32 need = (sys->timers.poll_t1_ra1 != TMR_POLL_RA_NONE) ? 6u : 4u;
+                if (sys->timers.poll_t1_streak >= need) {
                     sys->timers.poll_t1_streak = 0u;
                     sys->cpu.idle_skip = 1u;
                     sys->cpu.cycles_left = 0;
@@ -573,11 +581,12 @@ static u32 timers_mmio_read(PsxSystem *sys, u32 addr, u32 width) {
                 }
             } else {
                 sys->timers.poll_t1_streak = 1u;
+                sys->timers.poll_t1_ra0 = cur_ra;
+                sys->timers.poll_t1_ra1 = TMR_POLL_RA_NONE;
             }
             sys->timers.poll_t1_val = cur_val;
             sys->timers.poll_t1_last_cyc = now;
             sys->timers.poll_t1_gte = gte_sum;
-            sys->timers.poll_t1_ra = cur_ra;
         }
         return (cur_val >> shift) & tmr_width_mask(width);
     }
@@ -670,6 +679,8 @@ void timers_reset(PsxSystem *sys) {
     }
     PsxTimers *tm = &sys->timers;
     memset(tm, 0, sizeof(*tm));
+    tm->poll_t1_ra0 = TMR_POLL_RA_NONE;
+    tm->poll_t1_ra1 = TMR_POLL_RA_NONE;
     psx_tick_t now = sched_now(sys);
     for (u32 i = 0u; i < 3u; i++) {
         tm->t[i].mode = TMR_MODE_IRQ_N;
@@ -710,7 +721,8 @@ void timers_state(PsxSystem *sys, StateIO *st) {
         tm->poll_t1_val = 0u;
         tm->poll_t1_last_cyc = 0u;
         tm->poll_t1_gte = 0u;
-        tm->poll_t1_ra = 0u;
+        tm->poll_t1_ra0 = TMR_POLL_RA_NONE;
+        tm->poll_t1_ra1 = TMR_POLL_RA_NONE;
         tm->poll_t1_streak = 0u;
     }
 }

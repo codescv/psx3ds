@@ -11,8 +11,8 @@
  * ============================================================================ */
 
 #define JIT_MAX_COLD_STUBS  160u
-#define JIT_EAGER_MAX_DEPTH 4u
-#define JIT_EAGER_BUDGET    32u
+#define JIT_EAGER_MAX_DEPTH 3u
+#define JIT_EAGER_BUDGET    16u
 
 typedef enum ColdStubKind {
     STUB_EXC = 0,
@@ -1018,9 +1018,12 @@ static bool insn_preserves_cpsr(u32 insn) {
 }
 
 static JIT_NOINLINE JitBlock *jit_emit_block_one_try(PsxSystem *sys, u32 start_pc,
-                                                     bool is_ram, u32 max_insns) {
+                                                     bool is_ram, u32 max_insns,
+                                                     bool scan_ready) {
     JitState *j = &sys->jit;
-    jit_scan_block_limit(sys, start_pc, max_insns, &g_scan_scratch);
+    if (!scan_ready) {
+        jit_scan_block_limit(sys, start_pc, max_insns, &g_scan_scratch);
+    }
     if (g_scan_scratch.ends_step_one) {
         return NULL;
     }
@@ -2134,8 +2137,7 @@ emit_tails:
     }
 
     u8 *entry_rx = JIT_RW2RX(&j->mem, rw_begin);
-    /* D-cache clean only; I-cache invalidated once by jit_compile_at_pc (v0.2.5). */
-    jit_mem_commit_dcache(&j->mem, rw_begin, aligned_bytes);
+    /* Batched D-cache clean + single I-cache invalidate in jit_compile_at_pc(). */
     g_icache_flush_pending = true;
 
     u16 b_idx = (u16)j->n_blocks++;
@@ -2180,10 +2182,12 @@ emit_tails:
 #undef scan
 }
 
-static JIT_NOINLINE JitBlock *jit_emit_block_leaf(PsxSystem *sys, u32 start_pc, bool is_ram) {
+static JIT_NOINLINE JitBlock *jit_emit_block_leaf(PsxSystem *sys, u32 start_pc,
+                                                   bool is_ram, bool scan_ready) {
     u32 max_insns = JIT_MAX_BLOCK_INSNS;
     for (;;) {
-        JitBlock *b = jit_emit_block_one_try(sys, start_pc, is_ram, max_insns);
+        JitBlock *b = jit_emit_block_one_try(sys, start_pc, is_ram, max_insns, scan_ready);
+        scan_ready = false;
         if (b) {
             return b;
         }
@@ -2233,9 +2237,11 @@ static JIT_NOINLINE JitBlock *jit_compile_internal(PsxSystem *sys, u32 start_pc,
 
     /* Eagerly compile intra-page static branch targets BEFORE emitting this block
      * so forward if/else diamonds and helper calls direct-link in 1 instruction! */
+    u32 before_budget = *budget;
     for (u32 k = 0u; k < n_eager; ++k) {
         jit_try_eager_target(sys, start_pc, parent_pages, eager_targets[k], depth, budget);
     }
+    bool scan_ready = (*budget == before_budget);
 
     /* Re-verify space after any eager child compilations */
     if (j->n_blocks >= j->max_blocks ||
@@ -2247,7 +2253,7 @@ static JIT_NOINLINE JitBlock *jit_compile_internal(PsxSystem *sys, u32 start_pc,
         return existing;
     }
 
-    return jit_emit_block_leaf(sys, start_pc, is_ram);
+    return jit_emit_block_leaf(sys, start_pc, is_ram, scan_ready);
 }
 
 /* ============================================================================
@@ -2263,7 +2269,7 @@ PSX_USED void *jit_compile_at_pc(PsxCpu *cpu) {
         return (void *)jit_exit;
     }
 
-    /* Top-level headroom check (>= 33 blocks & >= 33 * 4096 B code space) */
+    /* Top-level headroom check (>= JIT_EAGER_BUDGET + 1 blocks & code space) */
     if ((j->max_blocks - j->n_blocks) < (JIT_EAGER_BUDGET + 1u) ||
         (size_t)(j->code_end - j->code_ptr) < ((size_t)(JIT_EAGER_BUDGET + 1u) * JIT_MAX_BLOCK_BYTES)) {
         jit_flush_all(sys);
@@ -2273,13 +2279,17 @@ PSX_USED void *jit_compile_at_pc(PsxCpu *cpu) {
     }
 
     u64 t0 = plat_time_us();
+    u8 *batch_rw_start = j->code_ptr;
     u32 budget = JIT_EAGER_BUDGET;
     JitBlock *b = jit_compile_internal(sys, pc, 0u, &budget);
     /*
-     * Single I-cache invalidate for every block committed above -- even when the
-     * root failed (b == NULL): eagerly compiled children are already reachable
-     * through tab_ram/tab_bios and may be dispatched later.
+     * Single D-cache clean + I-cache invalidate for every block committed above --
+     * even when the root failed (b == NULL): eagerly compiled children are already
+     * reachable through tab_ram/tab_bios and may be dispatched later.
      */
+    if (j->code_ptr > batch_rw_start) {
+        jit_mem_commit_dcache(&j->mem, batch_rw_start, (u32)(j->code_ptr - batch_rw_start));
+    }
     jit_publish_icache(j);
     sys->stats.us_jit_compile += (u32)(plat_time_us() - t0);
     if (!b) {

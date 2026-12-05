@@ -136,22 +136,232 @@ __attribute__((noinline)) GpuTexAlphaClass gpu_tex_tiles_classify(
     return has1 ? GPU_TEX_ALPHA_ALL_STP : GPU_TEX_ALPHA_ALL_OPAQUE;
 }
 
+static inline u32 load_u32_unaligned(const void *src) {
+    u32 v;
+    memcpy(&v, src, 4u);
+    return v;
+}
+
+static inline void store_u32_unaligned(void *dst, u32 v) {
+    memcpy(dst, &v, 4u);
+}
+
+static inline GpuTexAlphaClass decode_4bpp_5551_fast(
+    u16 *dst_morton, const u16 *vram, u16 tp_x, u16 tp_y,
+    const u16 clut[16], const u8 ccls[16], u32 clut_union, GpuTexTileMasks *tm) {
+    u32 pair_lut[256];
+    for (u32 hi = 0u; hi < 16u; ++hi) {
+        u32 hi_sh = (u32)clut[hi] << 16;
+        for (u32 lo = 0u; lo < 16u; ++lo) {
+            pair_lut[(hi << 4) | lo] = (u32)clut[lo] | hi_sh;
+        }
+    }
+    if (tm == NULL && (clut_union & 2u) == 0u) {
+        for (u32 ty = 0u; ty < 32u; ++ty) {
+            for (u32 tx = 0u; tx < 32u; ++tx) {
+                u16 *tile = dst_morton + (((ty << 5) + tx) << 6);
+                u32 vx0 = ((u32)tp_x + (tx << 1)) & 0x3FFu;
+                for (u32 ry = 0u; ry < 8u; ++ry) {
+                    u32 vy = ((u32)tp_y + (ty << 3) + ry) & 0x1FFu;
+                    u32 w = load_u32_unaligned(vram + (vy << 10) + vx0);
+                    u32 my = k_morton_y[ry];
+                    store_u32_unaligned(tile + my +  0u, pair_lut[w & 0xFFu]);
+                    store_u32_unaligned(tile + my +  4u, pair_lut[(w >> 8) & 0xFFu]);
+                    store_u32_unaligned(tile + my + 16u, pair_lut[(w >> 16) & 0xFFu]);
+                    store_u32_unaligned(tile + my + 20u, pair_lut[w >> 24]);
+                }
+            }
+        }
+        return GPU_TEX_ALPHA_ALL_OPAQUE;
+    }
+
+    u8 pair_cls[256];
+    for (u32 hi = 0u; hi < 16u; ++hi) {
+        for (u32 lo = 0u; lo < 16u; ++lo) {
+            pair_cls[(hi << 4) | lo] = (u8)(ccls[lo] | ccls[hi]);
+        }
+    }
+    u32 cls_mask = 0u;
+    for (u32 ty = 0u; ty < 32u; ++ty) {
+        for (u32 tx = 0u; tx < 32u; ++tx) {
+            u16 *tile = dst_morton + (((ty << 5) + tx) << 6);
+            u32 vx0 = ((u32)tp_x + (tx << 1)) & 0x3FFu;
+            u32 tcls = 0u;
+            for (u32 ry = 0u; ry < 8u; ++ry) {
+                u32 vy = ((u32)tp_y + (ty << 3) + ry) & 0x1FFu;
+                u32 w = load_u32_unaligned(vram + (vy << 10) + vx0);
+                u32 b0 = w & 0xFFu, b1 = (w >> 8) & 0xFFu;
+                u32 b2 = (w >> 16) & 0xFFu, b3 = w >> 24;
+                u32 my = k_morton_y[ry];
+                store_u32_unaligned(tile + my +  0u, pair_lut[b0]);
+                store_u32_unaligned(tile + my +  4u, pair_lut[b1]);
+                store_u32_unaligned(tile + my + 16u, pair_lut[b2]);
+                store_u32_unaligned(tile + my + 20u, pair_lut[b3]);
+                tcls |= (u32)(pair_cls[b0] | pair_cls[b1] | pair_cls[b2] | pair_cls[b3]);
+            }
+            tile_masks_record(tm, tx, ty, tcls);
+            cls_mask |= tcls;
+        }
+    }
+    return mask_to_alpha_class(cls_mask);
+}
+
+static inline GpuTexAlphaClass decode_4bpp_8888_fast(
+    u32 *dst_morton, const u16 *vram, u16 tp_x, u16 tp_y,
+    const u32 clut[16], const u8 ccls[16], u32 clut_union, GpuTexTileMasks *tm) {
+    (void)clut_union;
+    u8 pair_cls[256];
+    for (u32 hi = 0u; hi < 16u; ++hi) {
+        for (u32 lo = 0u; lo < 16u; ++lo) {
+            pair_cls[(hi << 4) | lo] = (u8)(ccls[lo] | ccls[hi]);
+        }
+    }
+    u32 cls_mask = 0u;
+    for (u32 ty = 0u; ty < 32u; ++ty) {
+        for (u32 tx = 0u; tx < 32u; ++tx) {
+            u32 *tile = dst_morton + (((ty << 5) + tx) << 6);
+            u32 vx0 = ((u32)tp_x + (tx << 1)) & 0x3FFu;
+            u32 tcls = 0u;
+            for (u32 ry = 0u; ry < 8u; ++ry) {
+                u32 vy = ((u32)tp_y + (ty << 3) + ry) & 0x1FFu;
+                u32 w = load_u32_unaligned(vram + (vy << 10) + vx0);
+                u32 my = k_morton_y[ry];
+                tile[my +  0u] = clut[w & 0xFu];
+                tile[my +  1u] = clut[(w >> 4) & 0xFu];
+                tile[my +  4u] = clut[(w >> 8) & 0xFu];
+                tile[my +  5u] = clut[(w >> 12) & 0xFu];
+                tile[my + 16u] = clut[(w >> 16) & 0xFu];
+                tile[my + 17u] = clut[(w >> 20) & 0xFu];
+                tile[my + 20u] = clut[(w >> 24) & 0xFu];
+                tile[my + 21u] = clut[w >> 28];
+                tcls |= (u32)(pair_cls[w & 0xFFu] | pair_cls[(w >> 8) & 0xFFu] |
+                              pair_cls[(w >> 16) & 0xFFu] | pair_cls[w >> 24]);
+            }
+            tile_masks_record(tm, tx, ty, tcls);
+            cls_mask |= tcls;
+        }
+    }
+    return mask_to_alpha_class(cls_mask);
+}
+
+static inline GpuTexAlphaClass decode_8bpp_5551_fast(
+    u16 *dst_morton, const u16 *vram, u16 tp_x, u16 tp_y,
+    const u16 clut[256], const u8 ccls[256], u32 clut_union, GpuTexTileMasks *tm) {
+    if (tm == NULL && (clut_union & 2u) == 0u) {
+        for (u32 ty = 0u; ty < 32u; ++ty) {
+            for (u32 tx = 0u; tx < 32u; ++tx) {
+                u16 *tile = dst_morton + (((ty << 5) + tx) << 6);
+                u32 vx0 = ((u32)tp_x + (tx << 2)) & 0x3FFu;
+                for (u32 ry = 0u; ry < 8u; ++ry) {
+                    u32 vy = ((u32)tp_y + (ty << 3) + ry) & 0x1FFu;
+                    const u16 *p = vram + (vy << 10) + vx0;
+                    u32 w01 = load_u32_unaligned(p);
+                    u32 w23 = load_u32_unaligned(p + 2u);
+                    u32 my = k_morton_y[ry];
+                    store_u32_unaligned(tile + my +  0u,
+                        (u32)clut[w01 & 0xFFu] | ((u32)clut[(w01 >> 8) & 0xFFu] << 16));
+                    store_u32_unaligned(tile + my +  4u,
+                        (u32)clut[(w01 >> 16) & 0xFFu] | ((u32)clut[w01 >> 24] << 16));
+                    store_u32_unaligned(tile + my + 16u,
+                        (u32)clut[w23 & 0xFFu] | ((u32)clut[(w23 >> 8) & 0xFFu] << 16));
+                    store_u32_unaligned(tile + my + 20u,
+                        (u32)clut[(w23 >> 16) & 0xFFu] | ((u32)clut[w23 >> 24] << 16));
+                }
+            }
+        }
+        return GPU_TEX_ALPHA_ALL_OPAQUE;
+    }
+
+    u32 cls_mask = 0u;
+    for (u32 ty = 0u; ty < 32u; ++ty) {
+        for (u32 tx = 0u; tx < 32u; ++tx) {
+            u16 *tile = dst_morton + (((ty << 5) + tx) << 6);
+            u32 vx0 = ((u32)tp_x + (tx << 2)) & 0x3FFu;
+            u32 tcls = 0u;
+            for (u32 ry = 0u; ry < 8u; ++ry) {
+                u32 vy = ((u32)tp_y + (ty << 3) + ry) & 0x1FFu;
+                const u16 *p = vram + (vy << 10) + vx0;
+                u32 w01 = load_u32_unaligned(p);
+                u32 w23 = load_u32_unaligned(p + 2u);
+                u32 b0 = w01 & 0xFFu, b1 = (w01 >> 8) & 0xFFu;
+                u32 b2 = (w01 >> 16) & 0xFFu, b3 = w01 >> 24;
+                u32 b4 = w23 & 0xFFu, b5 = (w23 >> 8) & 0xFFu;
+                u32 b6 = (w23 >> 16) & 0xFFu, b7 = w23 >> 24;
+                u32 my = k_morton_y[ry];
+                store_u32_unaligned(tile + my +  0u, (u32)clut[b0] | ((u32)clut[b1] << 16));
+                store_u32_unaligned(tile + my +  4u, (u32)clut[b2] | ((u32)clut[b3] << 16));
+                store_u32_unaligned(tile + my + 16u, (u32)clut[b4] | ((u32)clut[b5] << 16));
+                store_u32_unaligned(tile + my + 20u, (u32)clut[b6] | ((u32)clut[b7] << 16));
+                tcls |= (u32)(ccls[b0] | ccls[b1] | ccls[b2] | ccls[b3] |
+                              ccls[b4] | ccls[b5] | ccls[b6] | ccls[b7]);
+            }
+            tile_masks_record(tm, tx, ty, tcls);
+            cls_mask |= tcls;
+        }
+    }
+    return mask_to_alpha_class(cls_mask);
+}
+
+static inline GpuTexAlphaClass decode_8bpp_8888_fast(
+    u32 *dst_morton, const u16 *vram, u16 tp_x, u16 tp_y,
+    const u32 clut[256], const u8 ccls[256], u32 clut_union, GpuTexTileMasks *tm) {
+    (void)clut_union;
+    u32 cls_mask = 0u;
+    for (u32 ty = 0u; ty < 32u; ++ty) {
+        for (u32 tx = 0u; tx < 32u; ++tx) {
+            u32 *tile = dst_morton + (((ty << 5) + tx) << 6);
+            u32 vx0 = ((u32)tp_x + (tx << 2)) & 0x3FFu;
+            u32 tcls = 0u;
+            for (u32 ry = 0u; ry < 8u; ++ry) {
+                u32 vy = ((u32)tp_y + (ty << 3) + ry) & 0x1FFu;
+                const u16 *p = vram + (vy << 10) + vx0;
+                u32 w01 = load_u32_unaligned(p);
+                u32 w23 = load_u32_unaligned(p + 2u);
+                u32 b0 = w01 & 0xFFu, b1 = (w01 >> 8) & 0xFFu;
+                u32 b2 = (w01 >> 16) & 0xFFu, b3 = w01 >> 24;
+                u32 b4 = w23 & 0xFFu, b5 = (w23 >> 8) & 0xFFu;
+                u32 b6 = (w23 >> 16) & 0xFFu, b7 = w23 >> 24;
+                u32 my = k_morton_y[ry];
+                tile[my +  0u] = clut[b0];
+                tile[my +  1u] = clut[b1];
+                tile[my +  4u] = clut[b2];
+                tile[my +  5u] = clut[b3];
+                tile[my + 16u] = clut[b4];
+                tile[my + 17u] = clut[b5];
+                tile[my + 20u] = clut[b6];
+                tile[my + 21u] = clut[b7];
+                tcls |= (u32)(ccls[b0] | ccls[b1] | ccls[b2] | ccls[b3] |
+                              ccls[b4] | ccls[b5] | ccls[b6] | ccls[b7]);
+            }
+            tile_masks_record(tm, tx, ty, tcls);
+            cls_mask |= tcls;
+        }
+    }
+    return mask_to_alpha_class(cls_mask);
+}
+
 /* --------------------------------------------------------------------------
  * Generic decode skeletons (T = u16 RGBA5551 or u32 RGBA8888)
  * -------------------------------------------------------------------------- */
-#define DEFINE_DECODE_CLUT4(NAME, T, CONV)                                                     \
+#define DEFINE_DECODE_CLUT4(NAME, T, CONV, FAST_FN)                                            \
     GpuTexAlphaClass NAME(T *dst_morton, const u16 *vram, u16 tp_x, u16 tp_y,                  \
                           u16 clut_x, u16 clut_y, const GpuTexWindowKey *tw,                   \
                           GpuTexTileMasks *tm) {                                               \
         T  clut[16];                                                                           \
         u8 ccls[16];                                                                           \
+        u32 clut_union = 0u;                                                                   \
         const u16 *clut_row = vram + (((u32)clut_y & 0x1FFu) << 10);                           \
         for (u32 i = 0; i < 16u; ++i) {                                                        \
             u16 c = clut_row[(clut_x + i) & 0x3FFu];                                           \
+            u8 cls = psx_texel_class_bits(c);                                                  \
             clut[i] = CONV(c);                                                                 \
-            ccls[i] = psx_texel_class_bits(c);                                                 \
+            ccls[i] = cls;                                                                     \
+            clut_union |= cls;                                                                 \
         }                                                                                      \
         tile_masks_clear(tm);                                                                  \
+        if (!tw_is_active(tw) && (tp_x & 1u) == 0u) {                                          \
+            return FAST_FN(dst_morton, vram, tp_x, tp_y, clut, ccls, clut_union, tm);          \
+        }                                                                                      \
         u32 cls_mask = 0u;                                                                     \
         if (!tw_is_active(tw)) {                                                               \
             for (u32 ty = 0; ty < 32u; ++ty) {                                                 \
@@ -212,19 +422,25 @@ __attribute__((noinline)) GpuTexAlphaClass gpu_tex_tiles_classify(
         return mask_to_alpha_class(cls_mask);                                                  \
     }
 
-#define DEFINE_DECODE_CLUT8(NAME, T, CONV)                                                     \
+#define DEFINE_DECODE_CLUT8(NAME, T, CONV, FAST_FN)                                            \
     GpuTexAlphaClass NAME(T *dst_morton, const u16 *vram, u16 tp_x, u16 tp_y,                  \
                           u16 clut_x, u16 clut_y, const GpuTexWindowKey *tw,                   \
                           GpuTexTileMasks *tm) {                                               \
         T  clut[256];                                                                          \
         u8 ccls[256];                                                                          \
+        u32 clut_union = 0u;                                                                   \
         const u16 *clut_row = vram + (((u32)clut_y & 0x1FFu) << 10);                           \
         for (u32 i = 0; i < 256u; ++i) {                                                       \
             u16 c = clut_row[(clut_x + i) & 0x3FFu];                                           \
+            u8 cls = psx_texel_class_bits(c);                                                  \
             clut[i] = CONV(c);                                                                 \
-            ccls[i] = psx_texel_class_bits(c);                                                 \
+            ccls[i] = cls;                                                                     \
+            clut_union |= cls;                                                                 \
         }                                                                                      \
         tile_masks_clear(tm);                                                                  \
+        if (!tw_is_active(tw) && (tp_x & 3u) == 0u) {                                          \
+            return FAST_FN(dst_morton, vram, tp_x, tp_y, clut, ccls, clut_union, tm);          \
+        }                                                                                      \
         u32 cls_mask = 0u;                                                                     \
         if (!tw_is_active(tw)) {                                                               \
             for (u32 ty = 0; ty < 32u; ++ty) {                                                 \
@@ -318,10 +534,10 @@ __attribute__((noinline)) GpuTexAlphaClass gpu_tex_tiles_classify(
         return mask_to_alpha_class(cls_mask);                                                  \
     }
 
-DEFINE_DECODE_CLUT4(gpu_morton_decode_4bpp_5551, u16, gpu_psx_to_rgba5551)
-DEFINE_DECODE_CLUT4(gpu_morton_decode_4bpp_8888, u32, gpu_psx_to_rgba8888)
-DEFINE_DECODE_CLUT8(gpu_morton_decode_8bpp_5551, u16, gpu_psx_to_rgba5551)
-DEFINE_DECODE_CLUT8(gpu_morton_decode_8bpp_8888, u32, gpu_psx_to_rgba8888)
+DEFINE_DECODE_CLUT4(gpu_morton_decode_4bpp_5551, u16, gpu_psx_to_rgba5551, decode_4bpp_5551_fast)
+DEFINE_DECODE_CLUT4(gpu_morton_decode_4bpp_8888, u32, gpu_psx_to_rgba8888, decode_4bpp_8888_fast)
+DEFINE_DECODE_CLUT8(gpu_morton_decode_8bpp_5551, u16, gpu_psx_to_rgba5551, decode_8bpp_5551_fast)
+DEFINE_DECODE_CLUT8(gpu_morton_decode_8bpp_8888, u32, gpu_psx_to_rgba8888, decode_8bpp_8888_fast)
 DEFINE_DECODE_15BPP(gpu_morton_decode_15bpp_5551, u16, gpu_psx_to_rgba5551)
 DEFINE_DECODE_15BPP(gpu_morton_decode_15bpp_8888, u32, gpu_psx_to_rgba8888)
 

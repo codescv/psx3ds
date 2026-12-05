@@ -513,9 +513,12 @@ const GpuTexSlot *gpu_texcache_lookup(GpuTexCache *tc, const u16 *vram,
 
     /* Paletted pages holding both STP=0 and STP=1 colours want RGBA8 (2-pass MIXED split) */
     bool want8_hint = false;
-    if (has_clut && tc->allow_rgba8) {
-        u32 c_union = scan_clut_class_union(vram, clut_x, clut_y, eff_depth == 0u ? 16u : 256u);
-        want8_hint = ((c_union & 3u) == 3u);
+    u32 c_union = 0u;
+    if (has_clut) {
+        c_union = scan_clut_class_union(vram, clut_x, clut_y, eff_depth == 0u ? 16u : 256u);
+        if (tc->allow_rgba8) {
+            want8_hint = ((c_union & 3u) == 3u);
+        }
     }
     if (victim->pixels == NULL && !ensure_slot_storage(tc, victim, want8_hint) &&
         !(want8_hint && ensure_slot_storage(tc, victim, false))) {
@@ -533,6 +536,7 @@ const GpuTexSlot *gpu_texcache_lookup(GpuTexCache *tc, const u16 *vram,
 
     u64 t_tex0 = stats ? plat_time_us() : 0ULL;
     GpuTexTileMasks *victim_tiles = &tc->slot_tiles[(u32)(victim - tc->slots)];
+    GpuTexTileMasks *pass_tiles = (has_clut && (c_union & 2u) == 0u) ? NULL : victim_tiles;
     GpuTexAlphaClass acls = GPU_TEX_ALPHA_ALL_OPAQUE;
     if (eff_depth == 0u) {
         bool want8 = want8_hint;
@@ -552,7 +556,7 @@ const GpuTexSlot *gpu_texcache_lookup(GpuTexCache *tc, const u16 *vram,
         } else {
             acls = gpu_morton_decode_4bpp_5551((u16 *)victim->pixels, vram,
                                                tp_x, tp_y, clut_x, clut_y, &tw_norm,
-                                               victim_tiles);
+                                               pass_tiles);
             if (acls == GPU_TEX_ALPHA_MIXED) {
                 acls = GPU_TEX_ALPHA_ALL_STP;
             }
@@ -575,7 +579,7 @@ const GpuTexSlot *gpu_texcache_lookup(GpuTexCache *tc, const u16 *vram,
         } else {
             acls = gpu_morton_decode_8bpp_5551((u16 *)victim->pixels, vram,
                                                tp_x, tp_y, clut_x, clut_y, &tw_norm,
-                                               victim_tiles);
+                                               pass_tiles);
             if (acls == GPU_TEX_ALPHA_MIXED) {
                 acls = GPU_TEX_ALPHA_ALL_STP;
             }
@@ -601,7 +605,11 @@ const GpuTexSlot *gpu_texcache_lookup(GpuTexCache *tc, const u16 *vram,
 
 #if PSX3DS_HAVE_CITRO3D
     /* Only flush D-cache on newly decoded/uploaded texture buffers! */
-    GSPGPU_FlushDataCache(victim->pixels, victim->pixel_bytes);
+    if (R_FAILED(svcFlushProcessDataCache(CUR_PROCESS_HANDLE,
+                                          (u32)(uintptr_t)victim->pixels,
+                                          victim->pixel_bytes))) {
+        GSPGPU_FlushDataCache(victim->pixels, victim->pixel_bytes);
+    }
 #endif
     if (stats) {
         stats->us_gpu_tex += (u32)(plat_time_us() - t_tex0);

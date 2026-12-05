@@ -1425,6 +1425,102 @@ static int test_idle_and_counted_loops(void) {
                        read_ram32(&g_sys[eng], 0x11000u) == 12u,
                    "Timer 1 read loop with MMIO write did NOT trigger idle_skip");
     }
+
+    /* 9. Two-site alternating jal GetRCnt Timer 1 spin (e.g., WE2002 VSync + GetRCnt loop) */
+    const u32 caller_two_site_rcnt[] = {
+        M_LUI(R_GP, 0x1F80u),
+        M_LUI(R_S0, 0x8001u),
+        M_ORI(R_S0, R_S0, 0x1000u),
+        /* 3 (loop_head): */
+        M_JAL(0x80010100u),         /* call site A -> $ra = base + 5*4 */
+        M_NOP,
+        M_BNE(R_V0, R_ZERO, 5),     /* -> idx 11 (halt) */
+        M_NOP,
+        M_JAL(0x80010100u),         /* call site B -> $ra = base + 9*4 */
+        M_NOP,
+        M_BEQ(R_V0, R_ZERO, -7),    /* -> idx 3 (loop_head) */
+        M_NOP,
+        /* 11 (halt): */
+        M_SW(R_V0, 0, R_S0),
+        M_BEQ(R_ZERO, R_ZERO, -2),
+        M_NOP
+    };
+    u32 two_site_halt_va = base + 11u * 4u;
+    for (int eng = 1; eng <= 2; ++eng) {
+        test_sys_prepare(&g_sys[eng], base);
+        write_code(&g_sys[eng], 0x10000u, caller_two_site_rcnt, 14u);
+        write_code(&g_sys[eng], 0x10100u, callee_get_rcnt, 4u);
+        write_ram32(&g_sys[eng], 0x11000u, 0u);
+        g_sys[eng].timers.t[1].rate_num = 0u;
+        g_sys[eng].timers.t[1].base_value = 0u;
+        g_sys[eng].timers.poll_t1_streak = 0u;
+        g_sys[eng].cpu.idle_skip = 0u;
+        g_sys[eng].cpu.cycles_left = 2000;
+        g_sys[eng].cpu.slice_len = 2000;
+        if (eng == 1) {
+            cpu_cached_run(&g_sys[eng]);
+        } else {
+            jit_run(&g_sys[eng]);
+        }
+        CHECK_TRUE(g_sys[eng].stats.idle_skips > 0u && g_sys[eng].cpu.idle_skip == 1u &&
+                       g_sys[eng].cpu.cycles_left <= 0,
+                   "2-site alternating Timer 1 jal GetRCnt spin triggered idle_skip");
+
+        g_sys[eng].timers.t[1].base_value = 1u;
+        g_sys[eng].cpu.idle_skip = 0u;
+        g_sys[eng].timers.poll_t1_streak = 0u;
+        run_engine_until_halt(&g_sys[eng], eng == 2, two_site_halt_va, 1000, 16u);
+        CHECK_TRUE(g_sys[eng].cpu.pc == two_site_halt_va && g_sys[eng].cpu.gpr[R_V0] == 1u &&
+                       read_ram32(&g_sys[eng], 0x11000u) == 1u,
+                   "2-site alternating Timer 1 spin exited cleanly when Timer 1 ticked");
+    }
+
+    /* 10. Straight-line 3+ distinct jal GetRCnt calls MUST NOT trigger idle_skip */
+    const u32 caller_three_site_linear[] = {
+        M_LUI(R_GP, 0x1F80u),
+        M_LUI(R_S0, 0x8001u),
+        M_ORI(R_S0, R_S0, 0x1000u),
+        M_JAL(0x80010100u),         /* call site 1 */
+        M_NOP,
+        M_JAL(0x80010100u),         /* call site 2 */
+        M_NOP,
+        M_JAL(0x80010100u),         /* call site 3 -> resets streak */
+        M_NOP,
+        M_JAL(0x80010100u),         /* call site 4 -> resets streak */
+        M_NOP,
+        M_JAL(0x80010100u),         /* call site 5 -> resets streak */
+        M_NOP,
+        M_JAL(0x80010100u),         /* call site 6 -> resets streak */
+        M_NOP,
+        M_ORI(R_T0, R_ZERO, 77u),
+        /* 16 (halt): */
+        M_SW(R_T0, 0, R_S0),
+        M_BEQ(R_ZERO, R_ZERO, -2),
+        M_NOP
+    };
+    u32 linear_halt_va = base + 16u * 4u;
+    for (int eng = 1; eng <= 2; ++eng) {
+        test_sys_prepare(&g_sys[eng], base);
+        write_code(&g_sys[eng], 0x10000u, caller_three_site_linear, 19u);
+        write_code(&g_sys[eng], 0x10100u, callee_get_rcnt, 4u);
+        write_ram32(&g_sys[eng], 0x11000u, 0u);
+        g_sys[eng].timers.t[1].rate_num = 0u;
+        g_sys[eng].timers.t[1].base_value = 0u;
+        g_sys[eng].timers.poll_t1_streak = 0u;
+        g_sys[eng].cpu.idle_skip = 0u;
+        g_sys[eng].cpu.cycles_left = 1000;
+        g_sys[eng].cpu.slice_len = 1000;
+        if (eng == 1) {
+            cpu_cached_run(&g_sys[eng]);
+        } else {
+            jit_run(&g_sys[eng]);
+        }
+        CHECK_TRUE(g_sys[eng].stats.idle_skips == 0u && g_sys[eng].cpu.idle_skip == 0u &&
+                       (g_sys[eng].cpu.pc == linear_halt_va ||
+                        g_sys[eng].cpu.pc == linear_halt_va + 4u) &&
+                       read_ram32(&g_sys[eng], 0x11000u) == 77u,
+                   "3+ distinct jal GetRCnt sites did NOT false-trigger idle_skip");
+    }
     return 0;
 }
 
@@ -1542,8 +1638,8 @@ static int test_rwx_inplace_exhaustion(void) {
     bool saved_luma = j->mem.luma_icache_svc;
     j->mem.mode = JIT_MEM_RWX_INPLACE;
     j->mem.luma_icache_svc = false;
-    /* jit_compile_at_pc flushes when < (JIT_EAGER_BUDGET + 1 = 33) * JIT_MAX_BLOCK_BYTES remain */
-    j->code_ptr = j->code_end - (33u * JIT_MAX_BLOCK_BYTES - 64u);
+    /* Leave < 1 block (< (JIT_EAGER_BUDGET + 1) * JIT_MAX_BLOCK_BYTES) so jit_compile_at_pc flushes */
+    j->code_ptr = j->code_end - (JIT_MAX_BLOCK_BYTES - 64u);
     write_ram32(s, 0x12000u, 0u);
     jit_invalidate_page(s, 0x10u);
     s->cpu.pc = base;

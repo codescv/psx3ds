@@ -1,5 +1,6 @@
 #include "arm_emit.h"
 
+#include <stddef.h>
 #include <string.h>
 
 const ArmReg k_jit_slot_regs[JIT_NUM_SLOTS] = {
@@ -645,7 +646,8 @@ void jit_scan_block_limit(const PsxSystem *sys, u32 start_pc, u32 max_insns, Jit
     } else if (max_insns > JIT_MAX_BLOCK_INSNS) {
         max_insns = JIT_MAX_BLOCK_INSNS;
     }
-    memset(out, 0, sizeof(*out));
+    /* Zero trailing metadata only; insns[0..n_insns-1] are zero-initialized as decoded. */
+    memset(&out->n_insns, 0, sizeof(*out) - offsetof(JitScanResult, n_insns));
     out->ram_pages[0] = JIT_PAGE_NONE;
     out->ram_pages[1] = JIT_PAGE_NONE;
     for (u32 s = 0u; s < JIT_NUM_SLOTS; ++s) {
@@ -743,15 +745,12 @@ void jit_scan_block_limit(const PsxSystem *sys, u32 start_pc, u32 max_insns, Jit
                 out->ram_pages[1] = tmp[1];
             }
 
-            out->insns[out->n_insns].raw = insn;
-            out->insns[out->n_insns].pc = cur_pc;
-            out->insns[out->n_insns].in_delay_slot = 0u;
-            out->n_insns++;
-
-            out->insns[out->n_insns].raw = ds_insn;
-            out->insns[out->n_insns].pc = ds_pc;
-            out->insns[out->n_insns].in_delay_slot = 1u;
-            out->n_insns++;
+            out->insns[out->n_insns++] = (JitDecodedInsn){
+                .raw = insn, .pc = cur_pc, .in_delay_slot = 0u
+            };
+            out->insns[out->n_insns++] = (JitDecodedInsn){
+                .raw = ds_insn, .pc = ds_pc, .in_delay_slot = 1u
+            };
 
             out->has_branch = true;
             if (scan_is_unlinked_cop0(ds_insn)) {
@@ -767,10 +766,9 @@ void jit_scan_block_limit(const PsxSystem *sys, u32 start_pc, u32 max_insns, Jit
             }
         }
 
-        out->insns[out->n_insns].raw = insn;
-        out->insns[out->n_insns].pc = cur_pc;
-        out->insns[out->n_insns].in_delay_slot = 0u;
-        out->n_insns++;
+        out->insns[out->n_insns++] = (JitDecodedInsn){
+            .raw = insn, .pc = cur_pc, .in_delay_slot = 0u
+        };
         est_words += cost;
 
         if (scan_terminates_immediately(insn)) {

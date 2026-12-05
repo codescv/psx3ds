@@ -345,6 +345,82 @@ static int test_tile_masks_classify(u16 *vram) {
     CHECK(cls == GPU_TEX_ALPHA_MIXED, "15bpp MIXED");
     CHECK(tm.stp1[1] == (1u << 2) && tm.stp0[1] == (1u << 5), "15bpp tile bits");
 
+    /* 4bpp + 8bpp fast paths (tm == NULL and tm != NULL) across ALL_OPAQUE / ALL_STP / MIXED */
+    u16 *buf5551_fast = (u16 *)calloc(GPU_HW_TEXPAGE_PIXELS, sizeof(u16));
+    u32 *buf8888_fast = (u32 *)calloc(GPU_HW_TEXPAGE_PIXELS, sizeof(u32));
+    CHECK(buf5551_fast != NULL && buf8888_fast != NULL, "calloc fastpath verify buffers");
+
+    for (u32 mode = 0u; mode < 3u; ++mode) {
+        memset(vram, 0, GPU_HW_VRAM_W * GPU_HW_VRAM_H * sizeof(u16));
+        u16 clut4_y = 480u, clut8_y = 482u;
+        for (u32 i = 1u; i < 16u; ++i) {
+            u16 stp = (mode == 1u || (mode == 2u && (i & 1u) != 0u)) ? 0x8000u : 0x0000u;
+            vram[(clut4_y << 10) + i] = (u16)(stp | (i << 10) | ((16u - i) << 5) | i);
+        }
+        for (u32 i = 1u; i < 256u; ++i) {
+            u16 stp = (mode == 1u || (mode == 2u && (i & 1u) != 0u)) ? 0x8000u : 0x0000u;
+            vram[(clut8_y << 10) + i] = (u16)(stp | ((i & 31u) << 10) | (i & 31u) | 0x0100u);
+        }
+        for (u32 y = 0u; y < 256u; ++y) {
+            for (u32 x = 0u; x < 64u; ++x) {
+                vram[(y << 10) + 64u + x] = (u16)((((x * 3u + y) & 0xFu)) |
+                                                  (((x + y) & 0xFu) << 4) |
+                                                  (((x * 5u + y) & 0xFu) << 8) |
+                                                  (((x ^ y) & 0xFu) << 12));
+            }
+            for (u32 x = 0u; x < 128u; ++x) {
+                vram[(y << 10) + 512u + x] = (u16)(((x * 7u + y) & 0xFFu) |
+                                                   (((x * 11u + y * 3u) & 0xFFu) << 8));
+            }
+        }
+        GpuTexAlphaClass exp_cls = (mode == 0u) ? GPU_TEX_ALPHA_ALL_OPAQUE
+                                                : ((mode == 1u) ? GPU_TEX_ALPHA_ALL_STP
+                                                                : GPU_TEX_ALPHA_MIXED);
+        GpuTexAlphaClass c4_tm = gpu_morton_decode_4bpp_5551(
+            buf5551, vram, 64u, 0u, 0u, clut4_y, NULL, &tm);
+        GpuTexAlphaClass c4_notm = gpu_morton_decode_4bpp_5551(
+            buf5551_fast, vram, 64u, 0u, 0u, clut4_y, NULL, NULL);
+        CHECK(c4_tm == exp_cls && c4_notm == exp_cls, "4bpp 5551 alpha class exact");
+        CHECK(memcmp(buf5551, buf5551_fast, GPU_HW_TEXPAGE_PIXELS * sizeof(u16)) == 0,
+              "4bpp 5551 tm==NULL matches tm!=NULL");
+        for (u32 sy = 0u; sy < 256u; sy += 37u) {
+            for (u32 sx = 0u; sx < 256u; sx += 19u) {
+                u16 w = vram[(sy << 10) + 64u + (sx >> 2)];
+                u32 idx = (w >> ((sx & 3u) << 2)) & 0xFu;
+                u16 exp5551 = gpu_psx_to_rgba5551(vram[(clut4_y << 10) + idx]);
+                CHECK(buf5551[gpu_morton_index(sx, sy, 256u)] == exp5551,
+                      "4bpp 5551 fastpath sample pixel exact");
+            }
+        }
+
+        GpuTexAlphaClass c4_8 = gpu_morton_decode_4bpp_8888(
+            buf8888, vram, 64u, 0u, 0u, clut4_y, NULL, &tm2);
+        CHECK(c4_8 == exp_cls && memcmp(&tm, &tm2, sizeof(tm)) == 0, "4bpp 8888 tm matches 5551");
+
+        GpuTexAlphaClass c8_tm = gpu_morton_decode_8bpp_5551(
+            buf5551, vram, 512u, 0u, 0u, clut8_y, NULL, &tm);
+        GpuTexAlphaClass c8_notm = gpu_morton_decode_8bpp_5551(
+            buf5551_fast, vram, 512u, 0u, 0u, clut8_y, NULL, NULL);
+        CHECK(c8_tm == exp_cls && c8_notm == exp_cls, "8bpp 5551 alpha class exact");
+        CHECK(memcmp(buf5551, buf5551_fast, GPU_HW_TEXPAGE_PIXELS * sizeof(u16)) == 0,
+              "8bpp 5551 tm==NULL matches tm!=NULL");
+        for (u32 sy = 0u; sy < 256u; sy += 37u) {
+            for (u32 sx = 0u; sx < 256u; sx += 19u) {
+                u16 w = vram[(sy << 10) + 512u + (sx >> 1)];
+                u32 idx = (w >> ((sx & 1u) << 3)) & 0xFFu;
+                u16 exp5551 = gpu_psx_to_rgba5551(vram[(clut8_y << 10) + idx]);
+                CHECK(buf5551[gpu_morton_index(sx, sy, 256u)] == exp5551,
+                      "8bpp 5551 fastpath sample pixel exact");
+            }
+        }
+
+        GpuTexAlphaClass c8_8 = gpu_morton_decode_8bpp_8888(
+            buf8888, vram, 512u, 0u, 0u, clut8_y, NULL, &tm2);
+        CHECK(c8_8 == exp_cls && memcmp(&tm, &tm2, sizeof(tm)) == 0, "8bpp 8888 tm matches 5551");
+    }
+
+    free(buf5551_fast);
+    free(buf8888_fast);
     free(buf8888);
     free(buf5551);
     return 0;
